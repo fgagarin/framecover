@@ -253,8 +253,21 @@ export component SaveButton inherits Rectangle {
     in property <string> text;
     in property <bool> saving;
     in property <string> tooltip;
+    /// Offer "Save as MP4" in the menu (the video is not MP4).
+    in property <bool> save-as-mp4-available;
     callback save-copy();
+    callback save-as-mp4();
     callback overwrite();
+
+    function activate(item: string) {
+        if item == "Save a copy" {
+            root.save-copy();
+        } else if item == "Save as MP4" {
+            root.save-as-mp4();
+        } else {
+            root.overwrite();
+        }
+    }
 
     // Phones only save copies: the open video is the app's private copy of
     // the picked file, so there is no original to overwrite.
@@ -342,14 +355,16 @@ export component SaveButton inherits Rectangle {
             drop-shadow-color: #00000040;
             VerticalLayout {
                 padding: 4px;
-                for item[index] in ["Save a copy", "Overwrite original…"]: Rectangle {
+                for item in root.save-as-mp4-available
+                    ? ["Save a copy", "Save as MP4", "Overwrite original…"]
+                    : ["Save a copy", "Overwrite original…"]: Rectangle {
                     height: 30px;
                     border-radius: 4px;
                     accessible-role: button;
                     accessible-label: item;
                     accessible-action-default => {
-                        if index == 0 { root.save-copy(); } else { root.overwrite(); }
-                            menu.close();
+                        root.activate(item);
+                        menu.close();
                     }
                     background: item-touch.has-hover ? #80808026 : transparent;
                     Text {
@@ -361,7 +376,7 @@ export component SaveButton inherits Rectangle {
                     }
                     item-touch := TouchArea {
                         clicked => {
-                            if index == 0 { root.save-copy(); } else { root.overwrite(); }
+                            root.activate(item);
                             menu.close();
                         }
                     }
@@ -467,7 +482,9 @@ export component Preview inherits Rectangle {
     in property <string> saved-label;
     in property <bool> image-mode;
     in property <bool> image-crop;
+    in property <bool> save-as-mp4-available;
     callback save-copy();
+    callback save-as-mp4();
     callback overwrite();
     callback show-reencode-reason();
     callback open-image();
@@ -726,7 +743,9 @@ export component Preview inherits Rectangle {
                 text: root.save-text;
                 saving: root.saving;
                 tooltip: root.save-tooltip;
+                save-as-mp4-available: root.save-as-mp4-available;
                 save-copy => { root.save-copy(); }
+                save-as-mp4 => { root.save-as-mp4(); }
                 overwrite => { root.overwrite(); }
             }
             if root.reencode-visible: Rectangle {

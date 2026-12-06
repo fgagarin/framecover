@@ -339,6 +339,7 @@ impl App {
             Event::SetImageFit(if crop { ImageFit::Crop } else { ImageFit::Fit })
         ));
         on!(on_save_copy, |app| app.dispatch(Event::SaveCopyClicked));
+        on!(on_save_as_mp4, |app| app.dispatch(Event::SaveAsMp4Clicked));
         on!(on_overwrite, |app| app.dispatch(Event::OverwriteClicked));
         on!(on_show_reencode_reason, |app| app
             .dispatch(Event::ShowReencodeReason));
@@ -917,6 +918,7 @@ impl App {
         w.set_progress_visible(s.save_progress.visible);
         w.set_progress_text(s.save_progress.text(Instant::now()).into());
         w.set_save_enabled(s.save_enabled());
+        w.set_save_as_mp4_available(s.save_as_mp4_available());
         w.set_save_text(s.save_button_text().into());
         w.set_saving(s.saving);
         w.set_save_tooltip(s.save_tooltip.as_str().into());

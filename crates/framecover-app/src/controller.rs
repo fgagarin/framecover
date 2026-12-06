@@ -106,6 +106,11 @@ pub fn default_copy_path(source: &Path) -> PathBuf {
     source.with_file_name(format!("{stem}-thumbnail{suffix}"))
 }
 
+/// `<stem>-thumbnail.mp4` next to `source`: the "Save as MP4" copy.
+pub fn default_mp4_copy_path(source: &Path) -> PathBuf {
+    default_copy_path(source).with_extension("mp4")
+}
+
 /// Suggested output of an MP4 conversion: `<stem>.mp4`, or
 /// `<stem>-converted.mp4` if that is the source itself or already exists.
 pub fn suggest_conversion_path(source: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
@@ -416,6 +421,11 @@ pub struct State {
     pub converting: bool,
     pub busy: bool,
     pub copy_destination: Option<PathBuf>,
+    /// Destination of "Save as MP4" copies (`<stem>-thumbnail.mp4`).
+    pub mp4_destination: Option<PathBuf>,
+    /// The running or last copy save converts to MP4: its conflict dialog
+    /// is about [`State::mp4_destination`].
+    pub saving_as_mp4: bool,
     pub skip_overwrite_warning: bool,
     pub frame_extract_active: bool,
     pub frame_extract_target_ms: Option<u64>,
@@ -456,6 +466,13 @@ impl State {
 
     pub fn play_enabled(&self) -> bool {
         self.timeline_enabled() && self.timeline.duration_ms() > 0
+    }
+
+    /// "Save as MP4" is offered for every container except MP4 itself.
+    pub fn save_as_mp4_available(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(|v| v.format != framecover_core::VideoFormat::Mp4)
     }
 
     pub fn save_enabled(&self) -> bool {
@@ -601,6 +618,8 @@ pub enum Event {
     SaveCopyClicked,
     /// "Overwrite original…" menu entry.
     OverwriteClicked,
+    /// "Save as MP4" menu entry: a copy converted to MP4.
+    SaveAsMp4Clicked,
     OverwriteWarningAnswered {
         choice: OverwriteChoice,
         suppress: bool,
@@ -712,6 +731,8 @@ impl Controller {
                 converting: false,
                 busy: false,
                 copy_destination: None,
+                mp4_destination: None,
+                saving_as_mp4: false,
                 skip_overwrite_warning: false,
                 frame_extract_active: false,
                 frame_extract_target_ms: None,
@@ -750,6 +771,7 @@ impl Controller {
                 | Event::FrameExtractFailed { .. }
                 | Event::SaveCopyClicked
                 | Event::OverwriteClicked
+                | Event::SaveAsMp4Clicked
                 | Event::UnhandledError(_)
         ) {
             self.state.playback = None;
@@ -797,6 +819,7 @@ impl Controller {
             } => self.on_extract_error(generation, &details),
             Event::SaveCopyClicked => self.on_apply_clicked(),
             Event::OverwriteClicked => self.on_overwrite_clicked(),
+            Event::SaveAsMp4Clicked => self.on_save_as_mp4_clicked(),
             Event::OverwriteWarningAnswered { choice, suppress } => {
                 self.on_overwrite_answered(choice, suppress)
             }
@@ -984,6 +1007,7 @@ impl Controller {
         s.cover = None;
         self.image_token += 1;
         s.copy_destination = None;
+        s.mp4_destination = None;
         s.current_frame = None;
         s.current_frame_position_ms = None;
         s.timeline.set_duration(video.duration_ms);
@@ -1350,7 +1374,19 @@ impl Controller {
             self.state.copy_destination = Some(default_copy_path(source));
         }
         let destination = self.state.copy_destination.clone();
-        self.start_apply(destination, false);
+        self.start_apply(destination, false, false);
+    }
+
+    fn on_save_as_mp4_clicked(&mut self) {
+        if !self.can_start_save() || !self.state.save_as_mp4_available() {
+            return;
+        }
+        if self.state.mp4_destination.is_none() {
+            let source = &self.state.video.as_ref().expect("checked").path;
+            self.state.mp4_destination = Some(default_mp4_copy_path(source));
+        }
+        let destination = self.state.mp4_destination.clone();
+        self.start_apply(destination, false, true);
     }
 
     fn on_overwrite_clicked(&mut self) {
@@ -1361,7 +1397,7 @@ impl Controller {
             self.state.dialogs.push(Dialog::OverwriteWarning);
             return;
         }
-        self.start_apply(None, false);
+        self.start_apply(None, false, false);
     }
 
     fn on_overwrite_answered(&mut self, choice: OverwriteChoice, suppress: bool) {
@@ -1377,11 +1413,11 @@ impl Controller {
         self.state.skip_overwrite_warning = suppress;
         match choice {
             OverwriteChoice::SaveCopy => self.on_apply_clicked(),
-            _ => self.start_apply(None, false),
+            _ => self.start_apply(None, false, false),
         }
     }
 
-    fn start_apply(&mut self, destination: Option<PathBuf>, overwrite: bool) {
+    fn start_apply(&mut self, destination: Option<PathBuf>, overwrite: bool, as_mp4: bool) {
         let s = &mut self.state;
         let (Some(video), Some((thumbnail, position_ms))) = (&s.video, s.selected_thumbnail())
         else {
@@ -1396,8 +1432,10 @@ impl Controller {
             position_ms,
             destination,
             overwrite,
+            as_mp4,
         };
         s.saving = true;
+        s.saving_as_mp4 = as_mp4;
         s.save_progress.start();
         s.last_save_duration = None;
         s.busy = true;
@@ -1413,7 +1451,12 @@ impl Controller {
     fn on_apply_done(&mut self, result: ApplyResult) {
         self.finish_save_state();
         if result.error_code == Some(ApplyError::DestinationExists) {
-            if let Some(destination) = self.state.copy_destination.clone() {
+            let destination = if self.state.saving_as_mp4 {
+                self.state.mp4_destination.clone()
+            } else {
+                self.state.copy_destination.clone()
+            };
+            if let Some(destination) = destination {
                 self.state.dialogs.push(Dialog::CopyConflict {
                     destination,
                     details: result.error_message,
@@ -1489,11 +1532,21 @@ impl Controller {
         {
             return;
         }
-        let Some(destination) = self.state.copy_destination.clone() else {
+        let as_mp4 = self.state.saving_as_mp4;
+        let destination = if as_mp4 {
+            self.state.mp4_destination.clone()
+        } else {
+            self.state.copy_destination.clone()
+        };
+        let Some(destination) = destination else {
             return;
         };
         match choice {
-            ConflictChoice::Overwrite => self.start_apply(Some(destination), true),
+            ConflictChoice::Overwrite => self.start_apply(Some(destination), true, as_mp4),
+            ConflictChoice::AnotherSuffix if as_mp4 => {
+                self.state.mp4_destination = Some(default_copy_path(&destination));
+                self.on_save_as_mp4_clicked();
+            }
             ConflictChoice::AnotherSuffix => {
                 self.state.copy_destination = Some(default_copy_path(&destination));
                 self.on_apply_clicked();
@@ -2312,8 +2365,92 @@ mod tests {
         assert_eq!(h.s().copy_destination, None);
     }
 
+    fn selected_mkv(h: &mut Harness) {
+        h.load(VideoFile {
+            path: "/fake/clip.mkv".into(),
+            format: framecover_core::VideoFormat::Mkv,
+            ..video(5000)
+        });
+        h.complete_extract();
+        h.send(Event::FilmstripSelected(1000));
+        h.complete_extract();
+    }
+
+    #[test]
+    fn save_as_mp4_is_offered_only_for_other_containers() {
+        let mut h = Harness::new();
+        selected(&mut h);
+        assert!(!h.s().save_as_mp4_available());
+        assert!(h.send(Event::SaveAsMp4Clicked).is_empty());
+
+        let mut h = Harness::new();
+        selected_mkv(&mut h);
+        assert!(h.s().save_as_mp4_available());
+        h.send(Event::SaveAsMp4Clicked);
+        let job = h.save_job().unwrap();
+        assert!(job.as_mp4);
+        assert!(!job.overwrite);
+        assert_eq!(
+            job.destination.as_deref(),
+            Some(Path::new("/fake/clip-thumbnail.mp4"))
+        );
+        assert_eq!(job.position_ms, Some(1000));
+        // The plain copy keeps its own name and container.
+        assert_eq!(h.s().copy_destination, None);
+    }
+
+    #[test]
+    fn save_as_mp4_conflict_choices() {
+        for (choice, expected) in [
+            (
+                ConflictChoice::AnotherSuffix,
+                Some(("/fake/clip-thumbnail-thumbnail.mp4", false)),
+            ),
+            (
+                ConflictChoice::Overwrite,
+                Some(("/fake/clip-thumbnail.mp4", true)),
+            ),
+            (ConflictChoice::Cancel, None),
+        ] {
+            let mut h = Harness::new();
+            selected_mkv(&mut h);
+            h.send(Event::SaveAsMp4Clicked);
+            h.send(Event::SaveFinished(ApplyResult::failure(
+                ApplyError::DestinationExists,
+                "exists",
+            )));
+            assert!(matches!(
+                h.s().top_dialog(),
+                Some(Dialog::CopyConflict { destination, .. })
+                    if destination == Path::new("/fake/clip-thumbnail.mp4")
+            ));
+            h.send(Event::CopyConflictAnswered(choice));
+            let got = h
+                .save_job()
+                .map(|j| (j.destination.clone().unwrap(), j.overwrite, j.as_mp4));
+            assert_eq!(
+                got,
+                expected.map(|(p, o)| (PathBuf::from(p), o, true)),
+                "{choice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_video_resets_mp4_destination() {
+        let mut h = Harness::new();
+        selected_mkv(&mut h);
+        h.c.state.mp4_destination = Some("/fake/clip-thumbnail-thumbnail.mp4".into());
+        h.load(video(5000));
+        assert_eq!(h.s().mp4_destination, None);
+    }
+
     #[test]
     fn copy_path_naming() {
+        assert_eq!(
+            default_mp4_copy_path(Path::new("/v/a.b.mkv")),
+            PathBuf::from("/v/a.b-thumbnail.mp4")
+        );
         assert_eq!(
             default_copy_path(Path::new("/v/a.b.mp4")),
             PathBuf::from("/v/a.b-thumbnail.mp4")

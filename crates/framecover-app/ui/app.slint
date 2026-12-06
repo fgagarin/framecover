@@ -52,6 +52,7 @@ export component AppWindow inherits Window {
     in property <bool> progress-visible;
     in property <string> progress-text;
     in property <bool> save-enabled;
+    in property <bool> save-as-mp4-available;
     in property <string> save-text: "Save thumbnail";
     in property <bool> saving;
     in property <string> save-tooltip;
@@ -73,6 +74,7 @@ export component AppWindow inherits Window {
     callback open-file();
     callback path-clicked();
     callback save-copy();
+    callback save-as-mp4();
     callback overwrite();
     callback show-reencode-reason();
     callback open-image();
@@ -216,7 +218,9 @@ export component AppWindow inherits Window {
                 saved-label: root.saved-label;
                 image-mode: root.image-mode;
                 image-crop: root.image-crop;
+                save-as-mp4-available: root.save-as-mp4-available;
                 save-copy => { root.save-copy(); }
+                save-as-mp4 => { root.save-as-mp4(); }
                 overwrite => { root.overwrite(); }
                 show-reencode-reason => { root.show-reencode-reason(); }
                 open-image => { root.open-image(); }

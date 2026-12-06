@@ -63,7 +63,9 @@ opens About, with version, licence and update information.
 ### Saving copies and overwriting originals
 
 The arrow on the right of the Save button opens two actions: **Save a copy**
-(the default) and **Overwrite original…**. Overwriting the original displays a
+(the default) and **Overwrite original…**. For videos that are not MP4 it also
+offers **Save as MP4**, which saves the copy as `<name>-thumbnail.mp4`, remuxed
+when the codecs allow it and re-encoded to H.264/AAC otherwise. Overwriting the original displays a
 warning that the program may damage it, with **Save a copy**, **Overwrite**, and
 **Cancel** choices. The checkbox suppresses this warning only until the program
 restarts. If you have not tested the program on similar files, save a copy.
