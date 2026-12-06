@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use framecover_core::frame_stream::FrameSource;
-use framecover_core::{ApplyResult, Error, UpdateInfo, VideoFile};
+use framecover_core::{ApplyError, ApplyResult, Error, UpdateInfo, VideoFile};
 use image::RgbImage;
 
 use crate::error_report::error_details;
@@ -149,7 +149,8 @@ pub fn run_update_check(
     }
 }
 
-/// A save request: in place when `destination` is `None`, else a copy.
+/// A save request: in place when `destination` is `None`, else a copy
+/// (converted to MP4 first when `as_mp4`).
 #[derive(Debug, Clone)]
 pub struct SaveJob {
     pub video: std::sync::Arc<VideoFile>,
@@ -157,9 +158,77 @@ pub struct SaveJob {
     pub position_ms: Option<u64>,
     pub destination: Option<PathBuf>,
     pub overwrite: bool,
+    pub as_mp4: bool,
 }
 
 pub const CACHE_STAGE: &str = "Refreshing thumbnail cache";
+pub const CONVERT_STAGE: &str = "Converting to MP4";
+
+/// Hidden file next to `destination` that holds the converted video until
+/// the thumbnail is written into the real destination.
+fn mp4_staging_path(destination: &Path) -> PathBuf {
+    let stem = destination
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    destination.with_file_name(format!(".{stem}.framecover-converting.mp4"))
+}
+
+/// "Save as MP4": convert the source to a staged MP4, then save a copy of
+/// that with the thumbnail to `destination`. The staged file is always
+/// removed; the source is never modified.
+fn run_save_as_mp4(
+    services: &Services,
+    job: &SaveJob,
+    destination: &Path,
+    on_progress: &mut dyn FnMut(&str, Option<f64>),
+) -> ApplyResult {
+    // Fail before the (possibly long) conversion; the conflict dialog then
+    // asks whether to overwrite or pick another name.
+    if !job.overwrite && destination.exists() {
+        return ApplyResult::failure(
+            ApplyError::DestinationExists,
+            format!("{} already exists.", destination.display()),
+        );
+    }
+    let staged = mp4_staging_path(destination);
+    let started = Instant::now();
+    on_progress(CONVERT_STAGE, None);
+    let converted = services
+        .converter
+        .convert(&job.video.path, &staged, true, &mut |_| {})
+        .and_then(|path| services.loader.load(&path));
+    let result = match converted {
+        Err(err) => {
+            let code = match err {
+                Error::NoVideoStream(_) => ApplyError::NoVideoStream,
+                Error::Conversion(_) => ApplyError::FfmpegError,
+                _ => ApplyError::Unexpected,
+            };
+            ApplyResult::failure(code, details(&err))
+        }
+        Ok(video) => {
+            on_progress(CONVERT_STAGE, Some(started.elapsed().as_secs_f64()));
+            let mut result = services.copier.save_copy(
+                services.writer.as_ref(),
+                &video,
+                &job.thumbnail,
+                destination,
+                job.overwrite,
+                job.position_ms,
+                Some(&mut *on_progress),
+            );
+            result.elapsed_ms = started.elapsed().as_millis() as u64;
+            result
+        }
+    };
+    if let Err(err) = std::fs::remove_file(&staged)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("Could not remove {}: {err}", staged.display());
+    }
+    result
+}
 
 /// Embed the thumbnail (in place or as a copy), then refresh the
 /// file-manager cache on success.
@@ -169,6 +238,7 @@ pub fn run_apply(
     on_progress: &mut dyn FnMut(&str, Option<f64>),
 ) -> ApplyResult {
     let result = match &job.destination {
+        Some(destination) if job.as_mp4 => run_save_as_mp4(services, job, destination, on_progress),
         None => services.writer.write(
             &job.video,
             &job.thumbnail,
@@ -275,7 +345,84 @@ pub(crate) mod tests {
             position_ms: Some(1234),
             destination: destination.map(PathBuf::from),
             overwrite: false,
+            as_mp4: false,
         }
+    }
+
+    fn mp4_job(destination: &Path, overwrite: bool) -> SaveJob {
+        SaveJob {
+            video: Arc::new(VideoFile {
+                path: "/fake/clip.mkv".into(),
+                ..video(5000)
+            }),
+            destination: Some(destination.to_owned()),
+            overwrite,
+            as_mp4: true,
+            ..job(None)
+        }
+    }
+
+    #[test]
+    fn save_as_mp4_converts_to_staging_then_saves_copy() {
+        let (mut s, fakes) = services();
+        let converted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&converted);
+        s.converter = Arc::new(FakeConverter(Box::new(move |src, dst| {
+            seen.lock().unwrap().push((src.to_owned(), dst.to_owned()));
+            Ok(dst.to_owned())
+        })));
+        let destination = Path::new("/fake/clip-thumbnail.mp4");
+        let mut stages = Vec::new();
+        let result = run_apply(&s, &mp4_job(destination, false), &mut |stage, done| {
+            stages.push((stage.to_owned(), done.is_some()))
+        });
+        assert!(result.success, "{:?}", result.error_message);
+        assert_eq!(
+            *converted.lock().unwrap(),
+            vec![(
+                PathBuf::from("/fake/clip.mkv"),
+                PathBuf::from("/fake/.clip-thumbnail.framecover-converting.mp4")
+            )]
+        );
+        assert_eq!(
+            *fakes.copier.calls.lock().unwrap(),
+            vec![(destination.to_owned(), false, Some(1234))]
+        );
+        assert_eq!(stages[0], (CONVERT_STAGE.to_owned(), false));
+        assert_eq!(stages[1], (CONVERT_STAGE.to_owned(), true));
+        assert!(fakes.writer.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn save_as_mp4_reports_existing_destination_before_converting() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("clip-thumbnail.mp4");
+        std::fs::write(&destination, b"old").unwrap();
+        let (mut s, fakes) = services();
+        s.converter = Arc::new(FakeConverter(Box::new(|_, _| {
+            panic!("must not convert when the destination exists")
+        })));
+        let result = run_apply(&s, &mp4_job(&destination, false), &mut |_, _| {});
+        assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
+        assert!(fakes.copier.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn save_as_mp4_conversion_failure_is_reported_and_staging_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("clip-thumbnail.mp4");
+        let (mut s, fakes) = services();
+        s.converter = Arc::new(FakeConverter(Box::new(|_, dst| {
+            std::fs::write(dst, b"partial").unwrap();
+            Err(Error::Conversion("encoder failed".into()))
+        })));
+        let result = run_apply(&s, &mp4_job(&destination, false), &mut |_, _| {});
+        assert!(!result.success);
+        assert_eq!(result.error_code, Some(ApplyError::FfmpegError));
+        assert!(result.error_message.unwrap().contains("encoder failed"));
+        assert!(fakes.copier.calls.lock().unwrap().is_empty());
+        assert!(!mp4_staging_path(&destination).exists());
+        assert!(!destination.exists());
     }
 
     #[test]
@@ -481,6 +628,7 @@ mod production_tests {
             position_ms: Some(1200),
             destination: Some(destination.clone()),
             overwrite: false,
+            as_mp4: false,
         };
         let mut stages = Vec::new();
         let result = run_apply(&services, &job, &mut |name, done| {
@@ -497,6 +645,40 @@ mod production_tests {
             copy.thumbnail_position_ms,
             Some(1200 + result.duration_shift_ms)
         );
+    }
+
+    #[test]
+    fn save_mkv_as_mp4_with_real_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("clip.mkv");
+        generate(
+            &source,
+            &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"],
+        );
+        let services = Services::production();
+        let video = loaded(&services, &source);
+        let mut frames = (services.frame_sources)(&video);
+        let frame = run_frame_at(frames.as_mut(), 1200).unwrap();
+        drop(frames);
+
+        let destination = dir.path().join("clip-thumbnail.mp4");
+        let job = SaveJob {
+            video: Arc::new(video),
+            thumbnail: Arc::new(frame),
+            position_ms: Some(1200),
+            destination: Some(destination.clone()),
+            overwrite: false,
+            as_mp4: true,
+        };
+        let result = run_apply(&services, &job, &mut |_, _| {});
+        assert!(result.success, "{:?}", result.error_message);
+        assert_eq!(result.output_path.as_deref(), Some(destination.as_path()));
+
+        let copy = loaded(&services, &destination);
+        assert_eq!(copy.format, framecover_core::VideoFormat::Mp4);
+        assert!(copy.existing_thumbnail.is_some());
+        assert!(!mp4_staging_path(&destination).exists());
+        assert!(source.exists(), "the source is never modified");
     }
 
     /// The app releases the preview's decoder before an in-place save, which
@@ -522,6 +704,7 @@ mod production_tests {
             position_ms: Some(1000),
             destination: None,
             overwrite: false,
+            as_mp4: false,
         };
         let result = run_apply(&services, &job, &mut |_, _| {});
         assert!(result.success, "{:?}", result.error_message);
@@ -587,6 +770,7 @@ mod production_tests {
                 position_ms,
                 destination: None,
                 overwrite: false,
+                as_mp4: false,
             };
             let result = run_apply(&services, &job, &mut |_, _| {});
             assert!(result.success, "{:?}", result.error_message);

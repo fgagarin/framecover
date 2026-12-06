@@ -615,6 +615,7 @@ fn set_one(
         position_ms,
         destination,
         overwrite: args.overwrite,
+        as_mp4: false,
     };
     let result = run_apply(services, &job, &mut |stage, done| {
         if done.is_none() {

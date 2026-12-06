@@ -2,7 +2,7 @@
 
 import { Button, CheckBox, TextEdit, ProgressIndicator, AboutSlint, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { WarningIcon } from "icons.slint";
+import { WarningIcon, StatusDot } from "icons.slint";
 
 export enum DialogKind {
     none,
@@ -21,8 +21,8 @@ export struct DialogData {
     kind: DialogKind,
     title: string,
     text: string,
-    /// Error stack trace, the conflict dialog's informative text or the
-    /// re-encode dialog's note on support requests.
+    /// Error stack trace, the conflict dialog's informative text, the
+    /// re-encode dialog's note on support requests or the About version.
     details: string,
 }
 
@@ -64,6 +64,46 @@ component Body inherits Text {
     color: Theme.text;
 }
 
+/// Update status in the About dialog: a coloured dot and grey text that
+/// turns link-coloured on hover. `accent` (when set) replaces the grey to
+/// draw attention, e.g. for an available update or an error.
+component UpdateStatus inherits Rectangle {
+    in property <string> text;
+    in property <string> tooltip;
+    in property <bool> enabled: true;
+    in property <color> accent: transparent;
+    in property <color> dot;
+    callback clicked();
+    property <color> text-color: touch.has-hover && root.enabled ? Theme.link
+        : root.accent != transparent ? root.accent
+        : Theme.muted;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            StatusDot { tint: root.dot; }
+        }
+        Text {
+            text: root.text;
+            font-size: 13px;
+            color: root.text-color;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+    if root.tooltip != "" && !Theme.mobile: Tooltip { text: @markdown("\{root.tooltip}"); }
+}
+
 component ButtonRow inherits HorizontalLayout {
     spacing: 8px;
     alignment: end;
@@ -81,6 +121,15 @@ export component DialogLayer inherits Rectangle {
     callback report-problem();
     callback request-support();
     callback open-project-page();
+
+    /// Update status shown in the About dialog.
+    in property <bool> update-visible;
+    in property <string> update-text;
+    in property <string> update-tooltip;
+    in property <bool> update-enabled: true;
+    in property <color> update-color: transparent;
+    in property <color> update-dot-color: Theme.dot-idle;
+    callback update-clicked();
 
     /// Local state of the overwrite warning and error dialog.
     in-out property <bool> suppress-warning;
@@ -218,7 +267,28 @@ export component DialogLayer inherits Rectangle {
             about-content := VerticalLayout {
                 width: parent.width;
                 spacing: 12px;
-                Body { text: data.text; }
+                VerticalLayout {
+                    // Name and version (in `details`), with the update
+                    // status beside them.
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Body {
+                            text: "FrameCover " + data.details;
+                            horizontal-stretch: 0;
+                            vertical-alignment: center;
+                        }
+                        if root.update-visible: UpdateStatus {
+                            horizontal-stretch: 1;
+                            text: root.update-text;
+                            tooltip: root.update-tooltip;
+                            enabled: root.update-enabled;
+                            accent: root.update-color;
+                            dot: root.update-dot-color;
+                            clicked => { root.update-clicked(); }
+                        }
+                    }
+                    Body { text: data.text; }
+                }
                 HorizontalLayout {
                     alignment: center;
                     AboutSlint { max-width: 300px; }

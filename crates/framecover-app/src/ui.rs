@@ -260,7 +260,7 @@ fn to_image(img: &RgbImage) -> Image {
     Image::from_rgb8(to_pixel_buffer(img))
 }
 
-/// Footer update dot colour.
+/// Update status dot colour (About dialog).
 fn dot_color(dot: Dot) -> slint::Color {
     let hex = match dot {
         Dot::Idle => 0x9ca3af,
@@ -271,8 +271,8 @@ fn dot_color(dot: Dot) -> slint::Color {
     slint::Color::from_argb_encoded(0xff00_0000 | hex)
 }
 
-/// Footer update text colour: only states that need attention are coloured;
-/// the rest use the footer's grey (`transparent`).
+/// Update status text colour: only states that need attention are coloured;
+/// the rest use the muted grey (`transparent`).
 fn status_color(dot: Dot) -> slint::Color {
     match dot {
         Dot::Idle | Dot::Latest => slint::Color::from_argb_encoded(0),
@@ -319,8 +319,6 @@ impl App {
 
     fn bind(self: &Rc<Self>) {
         let w = &self.window;
-        w.set_version(framecover_core::VERSION.into());
-        w.set_project_url(PROJECT_URL.into());
 
         macro_rules! on {
             ($setter:ident, |$app:ident $(, $arg:ident)*| $body:expr) => {{
@@ -341,6 +339,7 @@ impl App {
             Event::SetImageFit(if crop { ImageFit::Crop } else { ImageFit::Fit })
         ));
         on!(on_save_copy, |app| app.dispatch(Event::SaveCopyClicked));
+        on!(on_save_as_mp4, |app| app.dispatch(Event::SaveAsMp4Clicked));
         on!(on_overwrite, |app| app.dispatch(Event::OverwriteClicked));
         on!(on_show_reencode_reason, |app| app
             .dispatch(Event::ShowReencodeReason));
@@ -896,6 +895,7 @@ impl App {
         w.set_update_enabled(s.update.enabled);
         w.set_update_color(status_color(s.update.dot));
         w.set_update_dot_color(dot_color(s.update.dot));
+        w.set_update_available(s.update.dot == Dot::Update);
 
         w.set_video_path(
             s.video
@@ -918,6 +918,7 @@ impl App {
         w.set_progress_visible(s.save_progress.visible);
         w.set_progress_text(s.save_progress.text(Instant::now()).into());
         w.set_save_enabled(s.save_enabled());
+        w.set_save_as_mp4_available(s.save_as_mp4_available());
         w.set_save_text(s.save_button_text().into());
         w.set_saving(s.saving);
         w.set_save_tooltip(s.save_tooltip.as_str().into());
@@ -998,7 +999,7 @@ change its video codec.\n\nReason: {reason}"
             DialogKind::About,
             "About FrameCover".into(),
             about_text(),
-            String::new(),
+            framecover_core::VERSION.into(),
         ),
         Some(Dialog::Error { report, .. }) => (
             DialogKind::Error,
@@ -1016,14 +1017,14 @@ change its video codec.\n\nReason: {reason}"
 }
 
 fn about_text() -> String {
+    // The name and version are shown above this text, next to the update
+    // status (DialogData::details).
     format!(
-        "FrameCover {}\n\
-Pick any frame of a video and make it the file's thumbnail.\n\n\
+        "Pick any frame of a video and make it the file's thumbnail.\n\n\
 by {AUTHOR_NAME} · MIT License\n{PROJECT_URL}\n\n\
 The user interface is made with Slint, used under the Slint Royalty-free License 2.0.\n\n\
 Video processing is done by FFmpeg (ffmpeg.org), a separate program bundled with \
 FrameCover and licensed under the GNU GPL v3. Licence text, build sources and the \
-written source offer: https://github.com/fgagarin/framecover/blob/main/licenses/FFMPEG-NOTICE.txt",
-        framecover_core::VERSION
+written source offer: https://github.com/fgagarin/framecover/blob/main/licenses/FFMPEG-NOTICE.txt"
     )
 }
