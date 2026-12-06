@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
 <!-- insertion marker -->
+## [v0.7.0](https://github.com/fgagarin/framecover/releases/tag/v0.7.0) - 2026-12-07
+
+<small>[Compare with v0.6.1](https://github.com/fgagarin/framecover/compare/v0.6.1...v0.7.0)</small>
+
+### Features
+
+- save a copy as MP4 from the Save menu ([9725433](https://github.com/fgagarin/framecover/commit/972543350ce12d42eaa832be4097119413053569) by Fedor Gagarin). Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+- move About and update status out of the footer ([7ab3f64](https://github.com/fgagarin/framecover/commit/7ab3f6459f8e4befc474e86875cdb36fa37cdb71) by Fedor Gagarin). Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+### Build
+
+- add mise config with Rust toolchain, git-cliff and Makefile tasks ([58e5cdb](https://github.com/fgagarin/framecover/commit/58e5cdbf2a93a732013e71746e4310def0723b8a) by Fedor Gagarin). Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
 ## [v0.6.1](https://github.com/fgagarin/framecover/releases/tag/v0.6.1) - 2026-10-31
 
 <small>[Compare with v0.6.0](https://github.com/fgagarin/framecover/compare/v0.6.0...v0.6.1)</small>
