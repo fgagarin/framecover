@@ -57,8 +57,8 @@ installed: FFmpeg is included.
 3. Click **Save thumbnail** (or press **Ctrl+S**) to save a copy named
    `video-thumbnail.mp4`, leaving the original unchanged.
 
-Press **?** for all keyboard shortcuts. **About** in the footer shows version
-and licence information.
+Press **?** for all keyboard shortcuts. The **ⓘ** button in the top right corner
+opens About, with version, licence and update information.
 
 ### Saving copies and overwriting originals
 

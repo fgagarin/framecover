@@ -178,7 +178,7 @@ pub fn apply_duration_shift(
 // State pieces
 // ---------------------------------------------------------------------------
 
-/// Colour of the footer update dot.
+/// Colour of the update status dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dot {
     Idle,
@@ -187,7 +187,7 @@ pub enum Dot {
     Error,
 }
 
-/// Footer update indicator (port of `AppFooter` status logic).
+/// Update indicator shown in the About dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateIndicator {
     pub visible: bool,

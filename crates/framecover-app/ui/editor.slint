@@ -30,10 +30,42 @@ component OpenButton inherits Rectangle {
     Tooltip { text: @markdown("Open video file"); }
 }
 
+/// Opens the About dialog. `badge` marks it with a dot when an update is
+/// available (the update status itself is shown in the dialog).
+export component AboutButton inherits Rectangle {
+    in property <bool> badge;
+    callback clicked();
+    width: Theme.mobile ? 40px : 24px;
+    height: Theme.mobile ? 40px : 24px;
+    border-radius: 4px;
+    background: touch.pressed ? #80808040 : touch.has-hover ? #80808026 : transparent;
+    accessible-role: button;
+    accessible-label: root.badge ? "About FrameCover (update available)" : "About FrameCover";
+    accessible-action-default => { root.clicked(); }
+    InfoGlyph { width: Theme.mobile ? 24px : 18px; height: self.width; }
+    if root.badge: Rectangle {
+        x: root.width - self.width - (Theme.mobile ? 6px : 1px);
+        y: Theme.mobile ? 6px : 1px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Theme.dot-update;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if !Theme.mobile: Tooltip {
+        text: @markdown("\{root.badge ? "About FrameCover · update available" : "About FrameCover"}");
+    }
+}
+
 export component PathBar inherits HorizontalLayout {
     in property <string> path;
+    in property <bool> badge;
     callback open-clicked();
     callback path-clicked();
+    callback about-clicked();
     spacing: 8px;
 
     OpenButton { clicked => { root.open-clicked(); } }
@@ -55,6 +87,13 @@ export component PathBar inherits HorizontalLayout {
         Tooltip { text: @markdown("Show video in containing folder"); }
     }
     Rectangle { horizontal-stretch: 1; }
+    VerticalLayout {
+        alignment: start;
+        AboutButton {
+            badge: root.badge;
+            clicked => { root.about-clicked(); }
+        }
+    }
 }
 
 component Panel inherits Rectangle {
@@ -412,20 +451,6 @@ component MobileImageButtons inherits Rectangle {
     }
 }
 
-// Phone About button (it stands in for the desktop footer).
-component AboutButton inherits Rectangle {
-    callback clicked();
-    width: 40px;
-    height: 40px;
-    border-radius: 4px;
-    background: touch.pressed ? #80808040 : transparent;
-    accessible-role: button;
-    accessible-label: "About FrameCover";
-    accessible-action-default => { root.clicked(); }
-    InfoGlyph { width: 24px; height: 24px; }
-    touch := TouchArea { clicked => { root.clicked(); } }
-}
-
 export component Preview inherits Rectangle {
     in property <string> frame-title;
     in property <image> frame-image;
@@ -453,6 +478,7 @@ export component Preview inherits Rectangle {
     // Phones only: buttons in the Frame panel.
     callback open-file();
     callback show-about();
+    in property <bool> about-badge;
 
     // Two equal columns, positioned manually so image sizes never feed back
     // into the window layout. Phones have no room for the Thumbnail panel:
@@ -491,6 +517,7 @@ export component Preview inherits Rectangle {
                 alignment: start;
                 AboutButton {
                     y: (Theme.control-height - self.height) / 2;
+                    badge: root.about-badge;
                     clicked => { root.show-about(); }
                 }
                 OpenButton {
@@ -513,7 +540,10 @@ export component Preview inherits Rectangle {
                 height: parent.content-height;
                 spacing: 6px;
                 alignment: start;
-                AboutButton { clicked => { root.show-about(); } }
+                AboutButton {
+                    badge: root.about-badge;
+                    clicked => { root.show-about(); }
+                }
                 OpenButton { clicked => { root.open-file(); } }
                 MobileImageButtons {
                     vertical: true;

@@ -3,8 +3,7 @@
 
 import { Theme } from "theme.slint";
 import { StartScreen } from "start-screen.slint";
-import { AppFooter } from "footer.slint";
-import { PathBar, Preview, Filmstrip, Timeline, PlayButton, FilmTile } from "editor.slint";
+import { PathBar, AboutButton, Preview, Filmstrip, Timeline, PlayButton, FilmTile } from "editor.slint";
 import { DialogLayer, DialogData, DialogKind } from "dialogs.slint";
 
 export { FilmTile, DialogData, DialogKind }
@@ -34,15 +33,14 @@ export component AppWindow inherits Window {
     in property <bool> drops-accepted: true;
     in property <bool> drag-hover;
 
-    // Footer
-    in property <string> version;
-    in property <string> project-url;
+    // Update status (About dialog) and a badge on the About button
     in property <bool> update-visible;
     in property <string> update-text;
     in property <string> update-tooltip;
     in property <bool> update-enabled: true;
     in property <color> update-color: transparent;
     in property <color> update-dot-color: Theme.dot-idle;
+    in property <bool> update-available;
 
     // Editor
     in property <string> video-path;
@@ -97,6 +95,10 @@ export component AppWindow inherits Window {
     callback error-report-problem();
     callback request-support();
 
+    /// An arrow key is held down to step through frames. Save stays
+    /// disabled until it is released, instead of blinking with every frame.
+    property <bool> stepping;
+
     /// Reset per-dialog local state; called by Rust whenever a new dialog opens.
     public function reset-dialog-state() {
         dialogs.suppress-warning = false;
@@ -124,10 +126,12 @@ export component AppWindow inherits Window {
                 return reject;
             }
             if event.text == Key.LeftArrow && !event.modifiers.control && !event.modifiers.alt {
+                root.stepping = true;
                 root.step-frame(-1);
                 return accept;
             }
             if event.text == Key.RightArrow && !event.modifiers.control && !event.modifiers.alt {
+                root.stepping = true;
                 root.step-frame(1);
                 return accept;
             }
@@ -153,6 +157,13 @@ export component AppWindow inherits Window {
             }
             reject
         }
+        key-released(event) => {
+            if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                root.stepping = false;
+            }
+            reject
+        }
+        focus-lost(reason) => { root.stepping = false; }
 
         VerticalLayout {
             // Phones: keep clear of the status and navigation bars.
@@ -162,6 +173,15 @@ export component AppWindow inherits Window {
             padding-bottom: (root.mobile ? 8px : 16px) + root.safe-area-insets.bottom;
             spacing: root.mobile ? 8px : 12px;
 
+            // Start screen: About sits alone in the top right corner, where
+            // the editor's path bar has it.
+            if !root.editor-visible: HorizontalLayout {
+                alignment: end;
+                AboutButton {
+                    badge: root.update-available;
+                    clicked => { root.show-about(); }
+                }
+            }
             if !root.editor-visible: StartScreen {
                 vertical-stretch: 1;
                 drop-title: root.drop-title;
@@ -174,8 +194,10 @@ export component AppWindow inherits Window {
             // Phones: the open button is in the Frame panel's header.
             if root.editor-visible && !root.mobile: PathBar {
                 path: root.video-path;
+                badge: root.update-available;
                 open-clicked => { root.open-file(); }
                 path-clicked => { root.path-clicked(); }
+                about-clicked => { root.show-about(); }
             }
             if root.editor-visible: Preview {
                 vertical-stretch: 1;
@@ -186,7 +208,7 @@ export component AppWindow inherits Window {
                 has-thumb: root.has-thumb;
                 progress-visible: root.progress-visible;
                 progress-text: root.progress-text;
-                save-enabled: root.save-enabled;
+                save-enabled: root.save-enabled && !root.stepping;
                 save-text: root.save-text;
                 saving: root.saving;
                 save-tooltip: root.save-tooltip;
@@ -202,6 +224,7 @@ export component AppWindow inherits Window {
                 set-image-crop(crop) => { root.set-image-crop(crop); }
                 step-frame(direction) => { root.step-frame(direction); }
                 open-file => { root.open-file(); }
+                about-badge: root.update-available;
                 show-about => { root.show-about(); }
             }
             if root.editor-visible: Filmstrip {
@@ -230,21 +253,6 @@ export component AppWindow inherits Window {
                     pointer(ratio, released) => { root.timeline-pointer(ratio, released); }
                 }
             }
-
-            // Phones show these in the top-bar menu of the editor.
-            if !root.mobile || !root.editor-visible: AppFooter {
-                version: root.version;
-                project-url: root.project-url;
-                status-visible: root.update-visible;
-                status-text: root.update-text;
-                status-tooltip: root.update-tooltip;
-                status-enabled: root.update-enabled;
-                status-color: root.update-color;
-                status-dot-color: root.update-dot-color;
-                open-project-page => { root.open-project-page(); }
-                show-about => { root.show-about(); }
-                status-clicked => { root.update-clicked(); }
-            }
         }
 
         // Drag-and-drop highlight over the editor (the start screen
@@ -266,6 +274,13 @@ export component AppWindow inherits Window {
             report-problem => { root.error-report-problem(); }
             request-support => { root.request-support(); }
             open-project-page => { root.open-project-page(); }
+            update-visible: root.update-visible;
+            update-text: root.update-text;
+            update-tooltip: root.update-tooltip;
+            update-enabled: root.update-enabled;
+            update-color: root.update-color;
+            update-dot-color: root.update-dot-color;
+            update-clicked => { root.update-clicked(); }
         }
     }
 }
