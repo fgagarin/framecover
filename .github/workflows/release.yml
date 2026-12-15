@@ -85,7 +85,7 @@ jobs:
               "$out/framecover/framecover" --version ;;
             windows)
               ./release-assets/framecover-*-windows.exe --version
-              unzip -q release-assets/framecover-*-windows-cli.zip -d "$out"
+              "$SYSTEMROOT/System32/tar.exe" -xf release-assets/framecover-*-windows-cli.zip -C "$out"
               "$out/framecover.com" --version ;;
           esac
       - uses: actions/upload-artifact@v7
