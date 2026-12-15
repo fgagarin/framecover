@@ -44,6 +44,8 @@ fn load_golden(case: &str) -> Option<(Value, Value)> {
 
 struct Norm {
     work_forms: Vec<String>,
+    /// `<OS temp dir>/framecover-`: start of `save_copy`'s staging directory.
+    staging_forms: Vec<String>,
 }
 
 fn strip_verbatim(s: &str) -> String {
@@ -52,19 +54,29 @@ fn strip_verbatim(s: &str) -> String {
 
 impl Norm {
     fn new(work: &Path) -> Self {
-        let mut forms = Vec::new();
-        for p in [
-            work.to_path_buf(),
-            std::fs::canonicalize(work).unwrap_or_else(|_| work.to_path_buf()),
-        ] {
-            let s = strip_verbatim(&p.to_string_lossy());
-            forms.push(s.clone());
-            forms.push(s.replace('\\', "/"));
-            forms.push(format!(r"\\?\{s}"));
+        let path_forms = |path: &Path| {
+            let mut forms = Vec::new();
+            for p in [
+                path.to_path_buf(),
+                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            ] {
+                let s = strip_verbatim(&p.to_string_lossy());
+                let s = s.trim_end_matches(['/', '\\']);
+                forms.push(s.to_owned());
+                forms.push(s.replace('\\', "/"));
+                forms.push(format!(r"\\?\{s}"));
+            }
+            forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+            forms.dedup();
+            forms
+        };
+        Self {
+            work_forms: path_forms(work),
+            staging_forms: path_forms(&std::env::temp_dir())
+                .iter()
+                .flat_map(|f| [format!("{f}/framecover-"), format!("{f}\\framecover-")])
+                .collect(),
         }
-        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
-        forms.dedup();
-        Self { work_forms: forms }
     }
 
     fn apply(&self, text: &str) -> String {
@@ -72,7 +84,16 @@ impl Norm {
         for form in &self.work_forms {
             text = text.replace(form.as_str(), "<WORK>");
         }
-        let text = text.replace("<WORK>\\", "<WORK>/");
+        let mut text = text.replace("<WORK>\\", "<WORK>/");
+        for form in &self.staging_forms {
+            while let Some(start) = text.find(form.as_str()) {
+                let name_end = start + form.len();
+                let end = text[name_end..]
+                    .find(['/', '\\'])
+                    .map_or(text.len(), |n| name_end + n + 1);
+                text.replace_range(start..end, "<STAGING>/");
+            }
+        }
         random_parts(&text)
     }
 }
@@ -95,13 +116,7 @@ fn random_parts(text: &str) -> String {
                 prefix_len = Some(4);
             }
         } else {
-            for p in [".save-", ".receipt-", ".backup-"] {
-                if rest.starts_with(p) {
-                    prefix_len = Some(p.len());
-                }
-            }
-            if prefix_len.is_none()
-                && rest.starts_with('-')
+            if rest.starts_with('-')
                 && rest.len() >= 13
                 && rest.as_bytes()[1..9].iter().all(|&c| is_rand(c))
                 && rest[9..].starts_with(".mp4")
@@ -347,16 +362,6 @@ impl Run {
         });
         if result.success && destination.exists() {
             step["output"] = describe(&destination);
-            let receipt = framecover_core::save_copy::receipt_path(&destination);
-            let data: Value =
-                serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
-            let mut keys: Vec<String> = data.as_object().unwrap().keys().cloned().collect();
-            keys.sort();
-            step["receipt"] = json!({
-                "file_name": receipt.file_name().unwrap().to_string_lossy(),
-                "keys": keys,
-                "version": data["version"],
-            });
         }
         step
     }
@@ -561,11 +566,6 @@ fn compare_save(d: &mut Diff, at: &str, expected: &Value, actual: &Value) {
             &expected["output"],
             &actual["output"],
         );
-        d.eq(
-            &format!("{at}.receipt"),
-            &expected["receipt"],
-            &actual["receipt"],
-        );
     }
 }
 
@@ -630,6 +630,44 @@ fn set_option(cmds: &mut [Value], i: usize, option: &str, value: &str) {
 /// frames before the preview's DTS; the concat output now rewrites the first
 /// two DTS (`setts`) instead of letting the muxer squash them.
 const SETTS_B_FRAMES: &str = "setts=pts=PTS:dts='if(lt(N,2),STARTPTS+(0)-(2-N)*512,DTS)'";
+
+/// Fix 7: a copy is staged in the OS temporary directory under its final name
+/// (Python: `.<stem>.save-XXXXXXXX<ext>` next to it), so the writer's `.vt_*`
+/// files are there too, and no receipt is written.
+fn stage_in_temp_dir(golden: &mut Value, cmds: &mut [Value]) {
+    for at in ["save", "first_save", "second_save"] {
+        if let Some(new) = golden
+            .get_mut(at)
+            .and_then(|step| step["new_files_in_directory"].as_array_mut())
+        {
+            new.retain(|n| !n.as_str().unwrap().ends_with(".video-thumbnailer.json"));
+        }
+    }
+    let staged = |text: &str| {
+        let text = text.replace("<WORK>/.vt_", "<STAGING>/.vt_");
+        match text.split_once("<WORK>/.") {
+            Some((before, name)) if name.contains(".save-XXXXXXXX") => {
+                format!(
+                    "{before}<STAGING>/{}",
+                    name.replacen(".save-XXXXXXXX", "", 1)
+                )
+            }
+            _ => text,
+        }
+    };
+    for cmd in cmds {
+        for key in ["argv", "concat_manifest"] {
+            for a in cmd
+                .get_mut(key)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                *a = json!(staged(a.as_str().unwrap()));
+            }
+        }
+    }
+}
 
 fn apply_intentional_deviations(case: &str, golden: &mut Value, cmds: &mut Vec<Value>) {
     // Fix 1 (README behaviour 1, "frame rate drift"): concat outputs keep the
@@ -1046,6 +1084,7 @@ fn run_case(case: &str, kind: Kind, make: impl FnOnce(&Path) -> PathBuf) {
         .cloned()
         .collect();
     apply_intentional_deviations(case, &mut golden, &mut golden_cmds);
+    stage_in_temp_dir(&mut golden, &mut golden_cmds);
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path();
     let src = make(work);
@@ -1300,10 +1339,6 @@ fn normaliser_matches_python_placeholders() {
         "a/.vt_cover_XXXXXXXX.jpg"
     );
     assert_eq!(random_parts("a/.vt_Ab3_9xYz.tmp"), "a/.vt_XXXXXXXX.tmp");
-    assert_eq!(
-        random_parts("a/.s-thumbnail.save-Ab3_9xYz.mp4"),
-        "a/.s-thumbnail.save-XXXXXXXX.mp4"
-    );
     assert_eq!(
         random_parts("a/.sample-converted-Ab3_9xYz.mp4"),
         "a/.sample-converted-XXXXXXXX.mp4"

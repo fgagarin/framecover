@@ -17,7 +17,7 @@ fn sha(path: &Path) -> String {
 }
 
 #[test]
-fn copy_save_preserves_original_and_reuses_without_duration_growth() {
+fn copy_save_preserves_original_and_overwrites_without_duration_growth() {
     let dir = tempfile::tempdir().unwrap();
     let sample = common::sample_video(dir.path());
     let original_digest = sha(&sample);
@@ -52,7 +52,7 @@ fn copy_save_preserves_original_and_reuses_without_duration_growth() {
         &support::load(&sample),
         &second_frame,
         &destination,
-        false,
+        true,
         Some(2000),
         None,
     );

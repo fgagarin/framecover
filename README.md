@@ -71,23 +71,23 @@ warning that the program may damage it, with **Save a copy**, **Overwrite**, and
 restarts. If you have not tested the program on similar files, save a copy.
 
 When a copy's name already exists, choose **Overwrite**, **Add another suffix**
-(for example, `video-thumbnail-thumbnail.mp4`), or **Cancel**. Previously saved
-copies of the same unchanged source can be updated without confirmation.
-The application verifies both files against a hidden receipt next to the copy;
-if the receipt is missing or either file has changed, it asks before overwriting.
-Keep the receipt with the copy to retain this verification across restarts.
+(for example, `video-thumbnail-thumbnail.mp4`), or **Cancel**.
 
-Copying, verification, and thumbnail processing run in the background. A failed
+Copies are prepared in the system's temporary directory, which needs room for the
+video and the working files; only the finished copy is written next to the
+original. Versions up to 0.7.0 also left a hidden
+`.<copy name>.video-thumbnailer.json` file there. It is no longer used and can be
+deleted.
+
+Copying and thumbnail processing run in the background. A failed
 copy save does not replace an existing destination. After saving a copy, the
 original stays open for frame selection, so saving again does not accumulate
 inserted preview frames. Container limitations still apply: formats without
 embedded cover art rely on the platform's thumbnail-cache support.
 
-On filesystems without hard-link support (such as FAT/exFAT), a new copy becomes
-visible while its bytes are being written. An interrupted write may leave an
-incomplete copy, but does not overwrite an existing file. If another application
-changes the destination during a save, recovery backups are retained whenever
-they cannot be restored safely; any recovery paths are included in the error.
+A new copy becomes visible while its bytes are being written. If writing fails, the
+incomplete copy is removed and a file being overwritten is put back; when that is
+not possible, it stays in the temporary directory and the error shows its path.
 
 ### How the thumbnail is stored
 
@@ -174,7 +174,7 @@ framecover extract clip.mp4 --at 50% -o frame.png
 `set` follows the app's saving rules: by default it saves a copy named
 `<name>-thumbnail.<ext>` next to each video (or `-o PATH` for a single video,
 `--output-dir DIR` for several), and replaces an existing copy only with
-`--overwrite`, unless it is a verified earlier copy of the same unchanged video.
+`--overwrite`.
 `--in-place` overwrites the original, like **Overwrite original…**. Progress and
 a warning when the whole video must be re-encoded go to stderr (`--quiet` hides
 them); each saved file's path goes to stdout, or one JSON object per video with

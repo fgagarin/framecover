@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use framecover_core::frame_stream::FrameSource;
+use framecover_core::save_copy::publish_from_temp;
 use framecover_core::{ApplyError, ApplyResult, Error, UpdateInfo, VideoFile};
 use image::RgbImage;
 
@@ -163,20 +164,11 @@ pub struct SaveJob {
 
 pub const CACHE_STAGE: &str = "Refreshing thumbnail cache";
 pub const CONVERT_STAGE: &str = "Converting to MP4";
+pub const PUBLISH_STAGE: &str = "Saving the MP4";
 
-/// Hidden file next to `destination` that holds the converted video until
-/// the thumbnail is written into the real destination.
-fn mp4_staging_path(destination: &Path) -> PathBuf {
-    let stem = destination
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    destination.with_file_name(format!(".{stem}.framecover-converting.mp4"))
-}
-
-/// "Save as MP4": convert the source to a staged MP4, then save a copy of
-/// that with the thumbnail to `destination`. The staged file is always
-/// removed; the source is never modified.
+/// "Save as MP4": convert the source and write the thumbnail in the OS
+/// temporary directory, then copy the finished MP4 to `destination`, the only
+/// file created there. The source is never modified.
 fn run_save_as_mp4(
     services: &Services,
     job: &SaveJob,
@@ -191,42 +183,55 @@ fn run_save_as_mp4(
             format!("{} already exists.", destination.display()),
         );
     }
-    let staged = mp4_staging_path(destination);
     let started = Instant::now();
+    // Removed with everything in it when dropped. The thumbnail writer puts
+    // its own temporary files next to the video it edits, so also in here.
+    let staging = match tempfile::Builder::new().prefix("framecover-").tempdir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            return ApplyResult::failure(
+                ApplyError::Unexpected,
+                format!("Could not create a temporary directory: {err}"),
+            );
+        }
+    };
+    let staged = staging
+        .path()
+        .join(destination.file_name().unwrap_or_default());
     on_progress(CONVERT_STAGE, None);
     let converted = services
         .converter
         .convert(&job.video.path, &staged, true, &mut |_| {})
         .and_then(|path| services.loader.load(&path));
-    let result = match converted {
+    let video = match converted {
         Err(err) => {
             let code = match err {
                 Error::NoVideoStream(_) => ApplyError::NoVideoStream,
                 Error::Conversion(_) => ApplyError::FfmpegError,
                 _ => ApplyError::Unexpected,
             };
-            ApplyResult::failure(code, details(&err))
+            return ApplyResult::failure(code, details(&err));
         }
-        Ok(video) => {
-            on_progress(CONVERT_STAGE, Some(started.elapsed().as_secs_f64()));
-            let mut result = services.copier.save_copy(
-                services.writer.as_ref(),
-                &video,
-                &job.thumbnail,
-                destination,
-                job.overwrite,
-                job.position_ms,
-                Some(&mut *on_progress),
-            );
-            result.elapsed_ms = started.elapsed().as_millis() as u64;
-            result
-        }
+        Ok(video) => video,
     };
-    if let Err(err) = std::fs::remove_file(&staged)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        log::warn!("Could not remove {}: {err}", staged.display());
+    on_progress(CONVERT_STAGE, Some(started.elapsed().as_secs_f64()));
+
+    let mut result = services.writer.write(
+        &video,
+        &job.thumbnail,
+        job.position_ms,
+        Some(&mut *on_progress),
+    );
+    if result.success {
+        let publishing = Instant::now();
+        on_progress(PUBLISH_STAGE, None);
+        match publish_from_temp(&job.video.path, &video.path, destination, job.overwrite) {
+            Ok(()) => result.output_path = Some(destination.to_owned()),
+            Err((code, message)) => result = ApplyResult::failure(code, message),
+        }
+        on_progress(PUBLISH_STAGE, Some(publishing.elapsed().as_secs_f64()));
     }
+    result.elapsed_ms = started.elapsed().as_millis() as u64;
     result
 }
 
@@ -362,35 +367,50 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn save_as_mp4_converts_to_staging_then_saves_copy() {
+    fn save_as_mp4_works_in_the_temp_dir_and_leaves_only_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path().to_owned();
         let (mut s, fakes) = services();
-        let converted = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = Arc::clone(&converted);
+        let staged = Arc::new(std::sync::Mutex::new(PathBuf::new()));
+        let seen = Arc::clone(&staged);
         s.converter = Arc::new(FakeConverter(Box::new(move |src, dst| {
-            seen.lock().unwrap().push((src.to_owned(), dst.to_owned()));
+            assert_eq!(src, Path::new("/fake/clip.mkv"));
+            assert!(dst.starts_with(std::env::temp_dir()));
+            assert!(!dst.starts_with(&output_dir));
+            std::fs::write(dst, b"converted").unwrap();
+            *seen.lock().unwrap() = dst.to_owned();
             Ok(dst.to_owned())
         })));
-        let destination = Path::new("/fake/clip-thumbnail.mp4");
+        let destination = dir.path().join("clip-thumbnail.mp4");
         let mut stages = Vec::new();
-        let result = run_apply(&s, &mp4_job(destination, false), &mut |stage, done| {
+        let result = run_apply(&s, &mp4_job(&destination, false), &mut |stage, done| {
             stages.push((stage.to_owned(), done.is_some()))
         });
         assert!(result.success, "{:?}", result.error_message);
+        assert_eq!(result.output_path.as_deref(), Some(destination.as_path()));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"converted");
+        assert_eq!(names(dir.path()), ["clip-thumbnail.mp4"]);
+
+        let staged = staged.lock().unwrap().clone();
         assert_eq!(
-            *converted.lock().unwrap(),
-            vec![(
-                PathBuf::from("/fake/clip.mkv"),
-                PathBuf::from("/fake/.clip-thumbnail.framecover-converting.mp4")
-            )]
+            *fakes.writer.writes.lock().unwrap(),
+            vec![(staged.clone(), Some(1234))]
         );
-        assert_eq!(
-            *fakes.copier.calls.lock().unwrap(),
-            vec![(destination.to_owned(), false, Some(1234))]
-        );
+        assert!(!staged.parent().unwrap().exists());
+        assert!(fakes.copier.calls.lock().unwrap().is_empty());
         assert_eq!(stages[0], (CONVERT_STAGE.to_owned(), false));
         assert_eq!(stages[1], (CONVERT_STAGE.to_owned(), true));
-        assert!(fakes.writer.writes.lock().unwrap().is_empty());
+        assert!(stages.contains(&(PUBLISH_STAGE.to_owned(), true)));
     }
 
     #[test]
@@ -421,8 +441,7 @@ pub(crate) mod tests {
         assert_eq!(result.error_code, Some(ApplyError::FfmpegError));
         assert!(result.error_message.unwrap().contains("encoder failed"));
         assert!(fakes.copier.calls.lock().unwrap().is_empty());
-        assert!(!mp4_staging_path(&destination).exists());
-        assert!(!destination.exists());
+        assert!(names(dir.path()).is_empty());
     }
 
     #[test]
@@ -677,8 +696,11 @@ mod production_tests {
         let copy = loaded(&services, &destination);
         assert_eq!(copy.format, framecover_core::VideoFormat::Mp4);
         assert!(copy.existing_thumbnail.is_some());
-        assert!(!mp4_staging_path(&destination).exists());
-        assert!(source.exists(), "the source is never modified");
+        // No staging files and no receipt; the source is kept.
+        assert_eq!(
+            super::tests::names(dir.path()),
+            ["clip-thumbnail.mp4", "clip.mkv"]
+        );
     }
 
     /// The app releases the preview's decoder before an in-place save, which

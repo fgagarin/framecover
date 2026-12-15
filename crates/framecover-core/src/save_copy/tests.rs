@@ -1,9 +1,9 @@
-//! Port of `tests/unit/test_save_copy.py`. The Python tests monkeypatch
-//! `os.link`, `os.replace`, `_digest`, `shutil.copyfile(obj)`,
-//! `_publish_exclusive` and `_write_receipt`; here the same points are hooks
-//! on the [`SaveOps`] seam.
+//! Port of `tests/unit/test_save_copy.py`, without its receipt and backup
+//! cases. The filesystem calls the Python tests monkeypatch are hooks on the
+//! [`SaveOps`] seam.
 
 use std::cell::RefCell;
+use std::io::Write;
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,29 +12,17 @@ use super::*;
 use crate::models::VideoFormat;
 
 type PathHook = Box<dyn Fn(&Path, &Path) -> io::Result<()>>;
-type DigestHook = Box<dyn Fn(&Path) -> io::Result<String>>;
 type StreamHook = Box<dyn Fn(&mut File, &mut File) -> io::Result<()>>;
-type PublishHook = Box<dyn Fn(&Hooks, &Path, &Path) -> io::Result<()>>;
 type Events = Rc<RefCell<Vec<(String, Option<f64>)>>>;
 
 #[derive(Default)]
 struct Hooks {
     link: Option<PathHook>,
-    replace: Option<PathHook>,
     copy_file: Option<PathHook>,
-    digest: Option<DigestHook>,
     copy_stream: Option<StreamHook>,
-    publish: Option<PublishHook>,
-    receipt: Option<Box<dyn Fn() -> io::Result<()>>>,
 }
 
 impl SaveOps for Hooks {
-    fn digest(&self, path: &Path) -> io::Result<String> {
-        match &self.digest {
-            Some(h) => h(path),
-            None => digest(path),
-        }
-    }
     fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
         match &self.copy_file {
             Some(h) => h(from, to),
@@ -51,24 +39,6 @@ impl SaveOps for Hooks {
         match &self.copy_stream {
             Some(h) => h(from, to),
             None => io::copy(from, to).map(drop),
-        }
-    }
-    fn replace(&self, from: &Path, to: &Path) -> io::Result<()> {
-        match &self.replace {
-            Some(h) => h(from, to),
-            None => std::fs::rename(from, to),
-        }
-    }
-    fn publish_exclusive(&self, from: &Path, to: &Path) -> io::Result<()> {
-        match &self.publish {
-            Some(h) => h(self, from, to),
-            None => publish_exclusive(self, from, to),
-        }
-    }
-    fn write_receipt(&self, destination: &Path, s: &str, o: &str) -> io::Result<()> {
-        match &self.receipt {
-            Some(h) => h(),
-            None => write_receipt(self, destination, s, o),
         }
     }
 }
@@ -123,7 +93,8 @@ fn default_write(
 ) -> impl FnMut(&VideoFile) -> ApplyResult + Send {
     move |staged| {
         let path = &staged.path;
-        assert_eq!(path.parent(), destination.parent());
+        assert_ne!(path.parent(), destination.parent());
+        assert!(path.starts_with(std::env::temp_dir()));
         assert_eq!(path.extension().unwrap(), "mp4");
         assert!(path != &source && path != &destination);
         assert_eq!(
@@ -206,25 +177,6 @@ impl Setup {
         names.sort();
         names
     }
-    fn backups(&self) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        for e in std::fs::read_dir(&self.dir).unwrap() {
-            let p = e.unwrap().path();
-            let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            if name.starts_with('.') && name.contains(".backup-") && p.is_dir() {
-                for inner in std::fs::read_dir(&p).unwrap() {
-                    out.push(inner.unwrap().path());
-                }
-            }
-        }
-        out
-    }
-    fn backup_dirs(&self) -> usize {
-        self.names()
-            .iter()
-            .filter(|n| n.contains(".backup-"))
-            .count()
-    }
 }
 
 fn read(p: &Path) -> Vec<u8> {
@@ -239,14 +191,8 @@ fn enospc() -> io::Error {
     io::Error::new(io::ErrorKind::StorageFull, "disk full")
 }
 
-fn in_backup_dir(p: &Path) -> bool {
-    p.parent()
-        .and_then(Path::file_name)
-        .is_some_and(|n| n.to_string_lossy().contains(".backup-"))
-}
-
 #[test]
-fn success_preserves_source_and_verifies_repeat() {
+fn success_preserves_source_and_creates_only_the_copy() {
     let s = setup();
     let result = s.save_with(&Hooks::default(), false, Some(120));
     assert!(result.success, "{:?}", result.error_message);
@@ -255,16 +201,14 @@ fn success_preserves_source_and_verifies_repeat() {
     assert_eq!(read(&s.destination), b"modified video contents");
     assert_eq!(read(&s.source), b"original video contents");
     assert_eq!(*s.writer.last_position.lock().unwrap(), Some(120));
-    let receipt_text = std::fs::read_to_string(receipt_path(&s.destination)).unwrap();
-    let receipt: serde_json::Value = serde_json::from_str(&receipt_text).unwrap();
-    assert_eq!(receipt["source_sha256"].as_str().unwrap().len(), 64);
-    assert_eq!(receipt["output_sha256"].as_str().unwrap().len(), 64);
-    // Python json.dump layout and key order.
-    assert!(receipt_text.starts_with(r#"{"version": 1, "source_sha256": ""#));
-    assert!(receipt_text.contains(r#"", "output_sha256": ""#));
-    assert!(s.save().success);
-    assert_eq!(s.writer.calls(), 2);
-    assert!(!s.names().iter().any(|n| n.contains(".save-")));
+    assert_eq!(s.names(), ["saved.mp4", "source.mp4"]);
+
+    // An earlier copy is an existing file like any other.
+    let repeated = s.save();
+    assert_eq!(repeated.error_code, Some(ApplyError::DestinationExists));
+    assert_eq!(s.writer.calls(), 1);
+    assert!(s.save_overwrite().success);
+    assert_eq!(s.names(), ["saved.mp4", "source.mp4"]);
 }
 
 #[test]
@@ -294,47 +238,17 @@ fn failed_write_leaves_source_and_destination_intact() {
 }
 
 #[test]
-fn unrelated_output_requires_explicit_overwrite() {
-    for receipt in [
-        None,
-        Some("{"),
-        Some("[]"),
-        Some("null"),
-        Some(r#"{"version": 1}"#),
-        Some(r#"{"version": 2}"#),
-    ] {
-        let s = setup();
-        std::fs::write(&s.destination, b"unrelated output").unwrap();
-        if let Some(content) = receipt {
-            std::fs::write(receipt_path(&s.destination), content).unwrap();
-        }
-        let result = s.save();
-        assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
-        assert!(!result.success);
-        assert_eq!(read(&s.destination), b"unrelated output");
-        assert_eq!(s.writer.calls(), 0);
-        assert!(s.save_overwrite().success);
-        assert_eq!(read(&s.source), b"original video contents");
-    }
-}
-
-#[test]
-fn stale_receipt_rejects_same_size_content_changes() {
-    for changed_source in [true, false] {
-        let s = setup();
-        assert!(s.save().success);
-        let path = if changed_source {
-            &s.source
-        } else {
-            &s.destination
-        };
-        let len = read(path).len();
-        std::fs::write(path, vec![b'x'; len]).unwrap();
-        let calls = s.writer.calls();
-        assert_eq!(s.save().error_code, Some(ApplyError::DestinationExists));
-        assert_eq!(s.writer.calls(), calls);
-        assert_eq!(read(path), vec![b'x'; len]);
-    }
+fn existing_output_requires_explicit_overwrite() {
+    let s = setup();
+    std::fs::write(&s.destination, b"unrelated output").unwrap();
+    let result = s.save();
+    assert!(!result.success);
+    assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
+    assert_eq!(read(&s.destination), b"unrelated output");
+    assert_eq!(s.writer.calls(), 0);
+    assert!(s.save_overwrite().success);
+    assert_eq!(read(&s.destination), b"modified video contents");
+    assert_eq!(read(&s.source), b"original video contents");
 }
 
 #[test]
@@ -394,35 +308,7 @@ fn no_clobber_publication_catches_racing_destination() {
     let result = s.save();
     assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
     assert_eq!(read(&s.destination), b"racing output");
-    assert!(!receipt_path(&s.destination).exists());
     assert_eq!(s.names().len(), 2);
-}
-
-#[test]
-fn verified_output_changed_during_write_is_not_replaced() {
-    let s = setup();
-    assert!(s.save().success);
-    let mut inner = default_write(s.source.clone(), s.destination.clone());
-    let dest = s.destination.clone();
-    s.writer.set(move |v| {
-        let r = inner(v);
-        std::fs::write(&dest, b"racing output").unwrap();
-        r
-    });
-    assert_eq!(s.save().error_code, Some(ApplyError::DestinationExists));
-    assert_eq!(read(&s.destination), b"racing output");
-}
-
-#[test]
-fn receipt_failure_warns_and_cannot_authorize_reuse() {
-    let s = setup();
-    let hooks = Hooks {
-        receipt: Some(Box::new(|| Err(io::Error::other("receipt is unwritable")))),
-        ..Hooks::default()
-    };
-    assert!(s.save_with(&hooks, false, None).success);
-    assert!(!receipt_path(&s.destination).exists());
-    assert_eq!(s.save().error_code, Some(ApplyError::DestinationExists));
 }
 
 #[test]
@@ -440,30 +326,19 @@ fn copy_failure_cleans_staging_file() {
 }
 
 #[test]
-fn progress_starts_before_hashing_and_copying() {
+fn progress_starts_before_copying() {
     let s = setup();
     let events: Events = Rc::default();
     let (e1, e2) = (events.clone(), events.clone());
+    let last = |events: &Events| events.borrow().last().cloned().unwrap();
     let hooks = Hooks {
-        digest: Some(Box::new(move |p| {
-            let last = e1.borrow().last().cloned().unwrap();
-            assert!(last.1.is_none());
-            assert!(
-                [
-                    "Verifying source and destination",
-                    "Copying source video",
-                    "Verifying saved copy"
-                ]
-                .contains(&last.0.as_str())
-            );
-            digest(p)
-        })),
         copy_file: Some(Box::new(move |a, b| {
-            assert_eq!(
-                e2.borrow().last().cloned().unwrap(),
-                ("Copying source video".to_owned(), None)
-            );
+            assert_eq!(last(&e1), ("Copying source video".to_owned(), None));
             copy_file(a, b)
+        })),
+        copy_stream: Some(Box::new(move |a, b| {
+            assert_eq!(last(&e2), ("Saving the copy".to_owned(), None));
+            io::copy(a, b).map(drop)
         })),
         ..Hooks::default()
     };
@@ -487,42 +362,33 @@ fn progress_starts_before_hashing_and_copying() {
         .filter(|(_, e)| e.is_none())
         .map(|(n, _)| n.as_str())
         .collect();
-    assert_eq!(
-        started,
-        [
-            "Verifying source and destination",
-            "Copying source video",
-            "Verifying saved copy"
-        ]
-    );
+    assert_eq!(started, ["Copying source video", "Saving the copy"]);
     assert!(events.iter().all(|(_, e)| e.is_none_or(|e| e >= 0.0)));
 }
+
+// ---------------------------------------------------------------------------
+// publish_exclusive (used by the converter)
+// ---------------------------------------------------------------------------
 
 #[test]
 fn unsupported_hardlinks_use_exclusive_copy() {
     for failure in [
         eopnotsupp as fn() -> io::Error,
         || io::Error::from(io::ErrorKind::CrossesDevices),
-        || {
-            if cfg!(windows) {
-                io::Error::from_raw_os_error(1314)
-            } else {
-                io::Error::from_raw_os_error(1)
-            }
-        },
+        || io::Error::from_raw_os_error(if cfg!(windows) { 1314 } else { 1 }),
     ] {
         let s = setup();
         let hooks = Hooks {
             link: Some(Box::new(move |_, _| Err(failure()))),
             ..Hooks::default()
         };
-        let result = s.save_with(&hooks, false, None);
-        assert!(result.success, "{:?}", result.error_message);
-        assert_eq!(result.output_path.as_deref(), Some(s.destination.as_path()));
-        assert_eq!(read(&s.destination), b"modified video contents");
-        assert_eq!(read(&s.source), b"original video contents");
-        assert!(s.save_with(&hooks, false, None).success);
-        assert_eq!(s.names().len(), 3);
+        publish_exclusive(&hooks, &s.source, &s.destination).unwrap();
+        assert_eq!(read(&s.destination), b"original video contents");
+        // An existing (racing) file is never clobbered.
+        std::fs::write(&s.destination, b"racing output").unwrap();
+        let err = publish_exclusive(&hooks, &s.source, &s.destination).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(read(&s.destination), b"racing output");
     }
 }
 
@@ -535,247 +401,28 @@ fn other_link_errors_are_not_treated_as_unsupported() {
         })),
         ..Hooks::default()
     };
-    let result = s.save_with(&hooks, false, None);
-    assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
+    assert!(publish_exclusive(&hooks, &s.source, &s.destination).is_err());
     assert!(!s.destination.exists());
 }
 
 #[test]
-fn unsupported_hardlinks_still_refuse_racing_destination() {
+fn exclusive_copy_failure_retains_and_reports_partial_output() {
     let s = setup();
-    let dest = s.destination.clone();
     let hooks = Hooks {
-        link: Some(Box::new(move |_, _| {
-            std::fs::write(&dest, b"racing output").unwrap();
-            Err(eopnotsupp())
-        })),
-        ..Hooks::default()
-    };
-    let result = s.save_with(&hooks, false, None);
-    assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
-    assert_eq!(read(&s.destination), b"racing output");
-}
-
-fn partial_copy_hooks() -> Hooks {
-    Hooks {
         link: Some(Box::new(|_, _| Err(eopnotsupp()))),
         copy_stream: Some(Box::new(|_, out| {
             out.write_all(b"partial")?;
             Err(enospc())
         })),
         ..Hooks::default()
-    }
-}
-
-#[test]
-fn exclusive_copy_failure_retains_and_reports_partial_output() {
-    let s = setup();
-    let result = s.save_with(&partial_copy_hooks(), false, None);
-    assert_eq!(result.error_code, Some(ApplyError::DiskFull));
-    assert_eq!(read(&s.destination), b"partial");
+    };
+    let err = publish_exclusive(&hooks, &s.source, &s.destination).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
     assert!(
-        result
-            .error_message
-            .unwrap()
+        err.to_string()
             .contains(&s.destination.display().to_string())
     );
-    assert_eq!(read(&s.source), b"original video contents");
-}
-
-#[test]
-fn exclusive_copy_failure_preserves_racing_replacement() {
-    let s = setup();
-    let dest = s.destination.clone();
-    let hooks = Hooks {
-        link: Some(Box::new(|_, _| Err(eopnotsupp()))),
-        copy_stream: Some(Box::new(move |_, _out| {
-            let replacement = dest.with_extension("racing");
-            std::fs::write(&replacement, b"racing output")?;
-            // Windows cannot replace a file that is still open; Python closes
-            // the output first, which the `&mut File` seam cannot express.
-            if cfg!(windows) {
-                return Err(enospc());
-            }
-            std::fs::rename(&replacement, &dest)?;
-            Err(enospc())
-        })),
-        ..Hooks::default()
-    };
-    assert!(!s.save_with(&hooks, false, None).success);
-    if cfg!(not(windows)) {
-        assert_eq!(read(&s.destination), b"racing output");
-    } else {
-        // The partial output is retained, never unlinked.
-        assert!(s.destination.exists());
-    }
-}
-
-#[test]
-fn verified_backup_restored_when_publish_fails() {
-    let s = setup();
-    assert!(s.save().success);
-    let hooks = Hooks {
-        publish: Some(Box::new(|ops, from, to| {
-            if from
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .contains(".save-")
-            {
-                return Err(enospc());
-            }
-            publish_exclusive(ops, from, to)
-        })),
-        ..Hooks::default()
-    };
-    let result = s.save_with(&hooks, false, None);
-    assert_eq!(result.error_code, Some(ApplyError::DiskFull));
-    assert_eq!(read(&s.destination), b"modified video contents");
-    assert_eq!(s.backup_dirs(), 0);
-}
-
-#[test]
-fn replacement_during_captured_digest_is_not_clobbered() {
-    let s = setup();
-    assert!(s.save().success);
-    let dest = s.destination.clone();
-    let hooks = Hooks {
-        digest: Some(Box::new(move |p| {
-            let value = digest(p);
-            if in_backup_dir(p) {
-                std::fs::write(&dest, b"racing unrelated output").unwrap();
-            }
-            value
-        })),
-        ..Hooks::default()
-    };
-    let result = s.save_with(&hooks, false, None);
-    assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
-    assert_eq!(read(&s.destination), b"racing unrelated output");
-    let message = result.error_message.unwrap();
-    assert!(message.contains("Previous destination retained at:"));
-    let backups = s.backups();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(read(&backups[0]), b"modified video contents");
-    assert!(message.contains(&backups[0].display().to_string()));
-}
-
-#[test]
-fn unrelated_capture_is_restored_on_digest_mismatch() {
-    let s = setup();
-    assert!(s.save().success);
-    let dest = s.destination.clone();
-    let hooks = Hooks {
-        replace: Some(Box::new(move |from, to| {
-            if in_backup_dir(to) {
-                std::fs::write(&dest, b"unrelated replacement").unwrap();
-            }
-            std::fs::rename(from, to)
-        })),
-        ..Hooks::default()
-    };
-    let result = s.save_with(&hooks, false, None);
-    assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
-    assert_eq!(read(&s.destination), b"unrelated replacement");
-    assert_eq!(s.backup_dirs(), 0);
-}
-
-#[test]
-fn interrupted_fallback_copy_preserves_previous_backup() {
-    let s = setup();
-    assert!(s.save().success);
-    let result = s.save_with(&partial_copy_hooks(), false, None);
-    assert_eq!(result.error_code, Some(ApplyError::DiskFull));
     assert_eq!(read(&s.destination), b"partial");
-    let message = result.error_message.unwrap();
-    assert!(message.contains(&s.destination.display().to_string()));
-    let backups = s.backups();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(read(&backups[0]), b"modified video contents");
-    assert!(message.contains(&backups[0].display().to_string()));
-    assert_eq!(read(&s.source), b"original video contents");
-}
-
-#[test]
-fn unrelated_capture_retained_when_racer_blocks_restoration() {
-    let s = setup();
-    assert!(s.save().success);
-    let (d1, d2) = (s.destination.clone(), s.destination.clone());
-    let hooks = Hooks {
-        replace: Some(Box::new(move |from, to| {
-            if in_backup_dir(to) {
-                std::fs::write(&d1, b"first unrelated replacement").unwrap();
-            }
-            std::fs::rename(from, to)
-        })),
-        digest: Some(Box::new(move |p| {
-            let value = digest(p);
-            if in_backup_dir(p) {
-                std::fs::write(&d2, b"second unrelated replacement").unwrap();
-            }
-            value
-        })),
-        ..Hooks::default()
-    };
-    let result = s.save_with(&hooks, false, None);
-    assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
-    assert_eq!(read(&s.destination), b"second unrelated replacement");
-    let backups = s.backups();
-    assert_eq!(backups.len(), 1);
-    assert_eq!(read(&backups[0]), b"first unrelated replacement");
-    assert!(
-        result
-            .error_message
-            .unwrap()
-            .contains(&backups[0].display().to_string())
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn captured_source_symlink_is_restored_or_retained_safely() {
-    for blocked_restore in [false, true] {
-        let s = setup();
-        assert!(s.save().success);
-        let racing_link = s.dir.join("racing-source-alias");
-        std::os::unix::fs::symlink(&s.source, &racing_link).unwrap();
-        let dest = s.destination.clone();
-        let hooks = Hooks {
-            replace: Some(Box::new(move |from, to| {
-                if in_backup_dir(to) {
-                    std::fs::rename(&racing_link, &dest)?;
-                    std::fs::rename(from, to)?;
-                    if blocked_restore {
-                        std::fs::write(&dest, b"racing output")?;
-                    }
-                    Ok(())
-                } else {
-                    std::fs::rename(from, to)
-                }
-            })),
-            ..Hooks::default()
-        };
-        let result = s.save_with(&hooks, false, None);
-        assert_eq!(result.error_code, Some(ApplyError::DestinationExists));
-        assert_eq!(read(&s.source), b"original video contents");
-        if !blocked_restore && is_symlink(&s.destination) {
-            assert_eq!(std::fs::read_link(&s.destination).unwrap(), s.source);
-            assert_eq!(s.backup_dirs(), 0);
-        } else {
-            let backups = s.backups();
-            assert_eq!(backups.len(), 1);
-            assert!(is_symlink(&backups[0]));
-            assert!(
-                result
-                    .error_message
-                    .unwrap()
-                    .contains(&backups[0].display().to_string())
-            );
-            if blocked_restore {
-                assert_eq!(read(&s.destination), b"racing output");
-            }
-        }
-    }
 }
 
 #[test]
@@ -792,16 +439,69 @@ fn copy_paths() {
         default_copy_path(Path::new("/v/noext")),
         Path::new("/v/noext-thumbnail")
     );
-    assert_eq!(
-        receipt_path(Path::new("/v/a.mp4")),
-        Path::new("/v/.a.mp4.video-thumbnailer.json")
-    );
+}
+
+// ---------------------------------------------------------------------------
+// publish_from_temp
+// ---------------------------------------------------------------------------
+
+fn staged_elsewhere() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("saved.mp4");
+    std::fs::write(&staged, b"finished mp4").unwrap();
+    (dir, staged)
 }
 
 #[test]
-fn receipt_layout_matches_json_dump() {
-    assert_eq!(
-        receipt_json("aa", "bb"),
-        r#"{"version": 1, "source_sha256": "aa", "output_sha256": "bb"}"#
-    );
+fn publish_from_temp_creates_only_the_destination() {
+    let s = setup();
+    let (_dir, staged) = staged_elsewhere();
+    publish_from_temp(&s.source, &staged, &s.destination, false).unwrap();
+    assert_eq!(read(&s.destination), b"finished mp4");
+    assert_eq!(s.names(), ["saved.mp4", "source.mp4"]);
+
+    let (code, _) = publish_from_temp(&s.source, &staged, &s.destination, false).unwrap_err();
+    assert_eq!(code, ApplyError::DestinationExists);
+}
+
+#[test]
+fn publish_from_temp_overwrites_and_drops_the_stale_receipt() {
+    let s = setup();
+    let (_dir, staged) = staged_elsewhere();
+    std::fs::write(&s.destination, b"old").unwrap();
+    std::fs::write(legacy_receipt_path(&s.destination), b"{}").unwrap();
+    publish_from_temp(&s.source, &staged, &s.destination, true).unwrap();
+    assert_eq!(read(&s.destination), b"finished mp4");
+    assert_eq!(s.names(), ["saved.mp4", "source.mp4"]);
+}
+
+#[test]
+fn publish_from_temp_failure_leaves_no_partial_and_restores_the_old_file() {
+    let s = setup();
+    let (_dir, staged) = staged_elsewhere();
+    let ops = Hooks {
+        copy_stream: Some(Box::new(|_, to| {
+            to.write_all(b"partial")?;
+            Err(enospc())
+        })),
+        ..Hooks::default()
+    };
+    let publish = |overwrite| {
+        publish_from_temp_with(&ops, &s.source, &staged, &s.destination, overwrite).unwrap_err()
+    };
+    assert_eq!(error_code(&publish(false)), ApplyError::DiskFull);
+    assert_eq!(s.names(), ["source.mp4"]);
+
+    std::fs::write(&s.destination, b"old").unwrap();
+    assert_eq!(error_code(&publish(true)), ApplyError::DiskFull);
+    assert_eq!(read(&s.destination), b"old");
+    assert_eq!(s.names(), ["saved.mp4", "source.mp4"]);
+}
+
+#[test]
+fn publish_from_temp_never_replaces_the_source() {
+    let s = setup();
+    let (_dir, staged) = staged_elsewhere();
+    assert!(publish_from_temp(&s.source, &staged, &s.source, true).is_err());
+    assert_eq!(read(&s.source), b"original video contents");
 }

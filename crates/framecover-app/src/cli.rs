@@ -6,7 +6,7 @@
 //! window exactly as before (`framecover video.mp4 [cover.jpg]`).
 //!
 //! Saving goes through the same job body as the GUI ([`workers::run_apply`]):
-//! copy-first via `save_copy` (with its receipts), or in place with the
+//! copy-first via `save_copy`, or in place with the
 //! writer, followed by the OS thumbnail-cache refresh.
 
 use std::ffi::OsString;
@@ -86,10 +86,8 @@ Set the thumbnail of videos to a frame or an image.
 
 By default each video is left unchanged and a copy named <name>-thumbnail.<ext> is
 saved next to it (like the app's Save a copy). An existing copy is replaced only
-with --overwrite, unless it is a copy FrameCover saved earlier from the same,
-unchanged video (verified by the hidden receipt next to it). --in-place modifies
-the original instead (the app's Overwrite original): this may damage the file, so
-try it on a copy first.
+with --overwrite. --in-place modifies the original instead (the app's Overwrite
+original): this may damage the file, so try it on a copy first.
 
 For MP4 and MOV, the chosen frame is inserted as a new first frame (the video and
 audio shift by one frame) and attached as cover art; MKV gets a cover.jpg
@@ -1106,7 +1104,7 @@ mod tests {
         let (code, out, _) = run_cli(&["set", "--help"]);
         assert_eq!(code, EXIT_OK);
         assert!(
-            out.contains("--in-place") && out.contains("receipt"),
+            out.contains("--in-place") && out.contains("--overwrite"),
             "{out}"
         );
     }
@@ -1190,8 +1188,12 @@ mod production_tests {
         assert!(saved.has_inserted_preview());
         assert!(saved.thumbnail_position_ms.is_some());
 
-        // The verified copy of the same source can be updated without --overwrite.
+        // Only the copy was added, and updating it needs --overwrite.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         let (code, _, err) = run_cli(&["set", s(&source), "--at", "50%", "-q"]);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("--overwrite"), "{err}");
+        let (code, _, err) = run_cli(&["set", s(&source), "--at", "50%", "-q", "--overwrite"]);
         assert_eq!(code, EXIT_OK, "{err}");
         assert!(err.is_empty(), "quiet: {err}");
 

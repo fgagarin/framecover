@@ -240,3 +240,6 @@ with a comment per fix) and compares everything else against Python.
   copies the source like `save_mp4`; the output stays HEVC Main with 126
   frames and no `reencode_reason`. The source's `hvc1` sample entry is put
   back afterwards (`sample_entries`, no ffmpeg command).
+- Receipts and staging next to the copy: `save_copy` stages in the OS temporary
+  directory (`<STAGING>/<copy name>`, with the writer's `.vt_*` files) and writes
+  no receipt, so `new_files_in_directory` holds only the copy.

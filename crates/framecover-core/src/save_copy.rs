@@ -1,18 +1,19 @@
-//! Copy-first saving with SHA-256 receipts (port of `core/save_copy.py`).
+//! Copy-first saving (port of `core/save_copy.py`).
 //!
-//! The source video is never modified. The thumbnail is written into a staged
-//! copy next to the destination, which is published only on success:
+//! The source video is never modified. It is copied to the OS temporary
+//! directory, where the thumbnail is written into it; only the finished file
+//! is then copied to the destination, so nothing else ever appears there:
 //!
-//! * without `overwrite`, publication is exclusive (hardlink, or `O_EXCL`
-//!   copy + fsync on filesystems without hardlinks), so a racing file is
-//!   never clobbered;
-//! * an existing destination is reused only when its receipt
-//!   (`.<name>.video-thumbnailer.json`) proves it is an earlier output for the
-//!   same source content; it is captured in a private backup first and
-//!   restored if anything goes wrong (or retained and reported).
+//! * an existing destination is replaced only with `overwrite`; without it the
+//!   destination is created exclusively, so a racing file is never clobbered;
+//! * a replaced file waits in the temporary directory and is put back if
+//!   anything goes wrong (or retained there and reported).
+//!
+//! Unlike the Python version (and FrameCover up to 0.7.0), no receipt is kept
+//! next to the copy, so saving the same copy again also needs `overwrite`.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -44,8 +45,8 @@ pub fn next_copy_path(destination: &Path) -> PathBuf {
     default_copy_path(destination)
 }
 
-/// Stable on-disk receipt name from before the FrameCover rename.
-pub fn receipt_path(destination: &Path) -> PathBuf {
+/// Receipt that versions up to 0.7.0 kept next to each copy.
+fn legacy_receipt_path(destination: &Path) -> PathBuf {
     let name = destination
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -55,8 +56,7 @@ pub fn receipt_path(destination: &Path) -> PathBuf {
 
 /// Write a thumbnail to a staged copy, publishing only a successful result.
 ///
-/// Existing outputs require explicit `overwrite` or a receipt matching the
-/// complete source and output contents. Blocking: call from a worker thread.
+/// Existing outputs require explicit `overwrite`. Blocking: call from a worker thread.
 /// Expected filesystem and writer failures are returned, never panicked.
 pub fn save_copy(
     writer: &dyn ThumbnailWriter,
@@ -84,9 +84,6 @@ pub fn save_copy(
 // ---------------------------------------------------------------------------
 
 pub(crate) trait SaveOps {
-    fn digest(&self, path: &Path) -> io::Result<String> {
-        digest(path)
-    }
     fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
         copy_file(from, to)
     }
@@ -96,23 +93,11 @@ pub(crate) trait SaveOps {
     fn copy_stream(&self, from: &mut File, to: &mut File) -> io::Result<()> {
         io::copy(from, to).map(drop)
     }
-    fn replace(&self, from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::rename(from, to)
-    }
-    fn publish_exclusive(&self, from: &Path, to: &Path) -> io::Result<()>;
-    fn write_receipt(&self, destination: &Path, source: &str, output: &str) -> io::Result<()>;
 }
 
 struct RealOps;
 
-impl SaveOps for RealOps {
-    fn publish_exclusive(&self, from: &Path, to: &Path) -> io::Result<()> {
-        publish_exclusive(self, from, to)
-    }
-    fn write_receipt(&self, destination: &Path, source: &str, output: &str) -> io::Result<()> {
-        write_receipt(self, destination, source, output)
-    }
-}
+impl SaveOps for RealOps {}
 
 fn digest(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
@@ -132,8 +117,7 @@ fn digest(path: &Path) -> io::Result<String> {
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     let mut src = File::open(from)?;
     let mut dst = File::create(to)?;
-    io::copy(&mut src, &mut dst)?;
-    dst.flush()
+    io::copy(&mut src, &mut dst).map(drop)
 }
 
 // ---------------------------------------------------------------------------
@@ -251,45 +235,6 @@ fn refuse_source_alias(source: &Path, destination: &Path) -> Result<(), SaveErro
     Ok(())
 }
 
-/// Python `receipt.get(key) == 1` for a JSON value (`True` and `1.0` count).
-fn equals_one(v: Option<&serde_json::Value>) -> bool {
-    match v {
-        Some(serde_json::Value::Number(n)) => n.as_f64() == Some(1.0),
-        Some(serde_json::Value::Bool(b)) => *b,
-        _ => false,
-    }
-}
-
-fn read_receipt(destination: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let text = std::fs::read(receipt_path(destination)).ok()?;
-    let text = String::from_utf8(text).ok()?;
-    match serde_json::from_str::<serde_json::Value>(&text).ok()? {
-        serde_json::Value::Object(map) => Some(map),
-        _ => None,
-    }
-}
-
-fn str_field<'a>(
-    map: &'a serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Option<&'a str> {
-    map.get(key).and_then(serde_json::Value::as_str)
-}
-
-fn verified(ops: &dyn SaveOps, destination: &Path, source_digest: &str) -> bool {
-    if is_symlink(destination) || !destination.is_file() {
-        return false;
-    }
-    let Some(receipt) = read_receipt(destination) else {
-        return false;
-    };
-    equals_one(receipt.get("version"))
-        && str_field(&receipt, "source_sha256") == Some(source_digest)
-        && ops
-            .digest(destination)
-            .is_ok_and(|d| str_field(&receipt, "output_sha256") == Some(d.as_str()))
-}
-
 /// Hardlink errors meaning "this filesystem cannot hardlink" (FAT/exFAT,
 /// cross-device, missing privilege): EOPNOTSUPP/ENOTSUP/ENOSYS/EPERM/EXDEV,
 /// Windows 1 (invalid function), 50 (not supported), 1314 (privilege).
@@ -338,7 +283,6 @@ fn publish_exclusive(ops: &dyn SaveOps, source: &Path, destination: &Path) -> io
     let copied = (|| -> io::Result<()> {
         let mut original = File::open(source)?;
         ops.copy_stream(&mut original, &mut output)?;
-        output.flush()?;
         output.sync_all()
     })();
     // A pathname cleanup could delete a concurrent writer's replacement, so a
@@ -354,62 +298,97 @@ fn publish_exclusive(ops: &dyn SaveOps, source: &Path, destination: &Path) -> io
     })
 }
 
-fn restore_backup(ops: &dyn SaveOps, backup: &Path, destination: &Path) -> Option<String> {
-    if let Err(err) = ops.publish_exclusive(backup, destination) {
-        warn!(
-            "Previous destination retained at {}: {err}",
-            backup.display()
-        );
-        return Some(format!(
-            " Previous destination retained at: {}",
-            backup.display()
-        ));
-    }
-    if let Err(err) = std::fs::remove_file(backup) {
-        warn!(
-            "Restored backup also retained at {}: {err}",
-            backup.display()
-        );
-    }
-    None
-}
-
-/// Receipt JSON in Python `json.dump` layout.
-fn receipt_json(source_digest: &str, output_digest: &str) -> String {
-    format!(
-        r#"{{"version": 1, "source_sha256": "{source_digest}", "output_sha256": "{output_digest}"}}"#
-    )
-}
-
-fn write_receipt(
-    ops: &dyn SaveOps,
+/// Publish `staged`, a finished file in the OS temporary directory, at
+/// `destination`. `source` is the original video, which is never replaced.
+///
+/// Nothing but `destination` itself is created in its directory: no staging
+/// file and no receipt. The contents are always copied rather than moved, as
+/// the temporary directory is often on another volume and a moved file would
+/// keep that directory's private permissions. With `overwrite`, the previous
+/// file waits in the temporary directory and is put back if the copy fails.
+pub fn publish_from_temp(
+    source: &Path,
+    staged: &Path,
     destination: &Path,
-    source_digest: &str,
-    output_digest: &str,
-) -> io::Result<()> {
-    let dir = parent_dir(destination);
-    let name = destination
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&format!(".{name}.receipt-"))
-        .suffix(".json")
-        .rand_bytes(8)
-        .tempfile_in(&dir)?;
-    tmp.write_all(receipt_json(source_digest, output_digest).as_bytes())?;
-    tmp.flush()?;
-    let tmp = tmp.into_temp_path();
-    ops.replace(&tmp, &receipt_path(destination))?;
-    let _ = tmp.keep();
+    overwrite: bool,
+) -> Result<(), (ApplyError, String)> {
+    publish_from_temp_with(&RealOps, source, staged, destination, overwrite)
+        .map_err(|err| (error_code(&err), err.to_string()))
+}
+
+fn publish_from_temp_with(
+    ops: &dyn SaveOps,
+    source: &Path,
+    staged: &Path,
+    destination: &Path,
+    overwrite: bool,
+) -> Result<(), SaveError> {
+    refuse_source_alias(source, destination)?;
+    if !overwrite || !destination.exists() {
+        return Ok(copy_to_new_file(ops, staged, destination)?);
+    }
+
+    let backup_directory = tempfile::Builder::new()
+        .prefix("framecover-backup-")
+        .tempdir()?;
+    let backup = backup_directory
+        .path()
+        .join(destination.file_name().unwrap_or_default());
+    move_file(destination, &backup)?;
+    if let Err(err) = copy_to_new_file(ops, staged, destination) {
+        // A file another program created there meanwhile is not ours to replace.
+        let restored = if destination.exists() {
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        } else {
+            move_file(&backup, destination)
+        };
+        let Err(restore_err) = restored else {
+            return Err(err.into());
+        };
+        let _ = backup_directory.keep();
+        warn!(
+            "Previous destination retained at {}: {restore_err}",
+            backup.display()
+        );
+        return Err(SaveError::Io(io::Error::new(
+            err.kind(),
+            format!(
+                "{err} Previous destination retained at: {}",
+                backup.display()
+            ),
+        )));
+    }
+    // Left by an older version for the replaced file; nothing reads it.
+    let _ = std::fs::remove_file(legacy_receipt_path(destination));
     Ok(())
 }
 
-fn parent_dir(path: &Path) -> PathBuf {
-    match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
+/// Copy `from` to `to`, which must not exist; a partial copy is removed.
+fn copy_to_new_file(ops: &dyn SaveOps, from: &Path, to: &Path) -> io::Result<()> {
+    let mut input = File::open(from)?;
+    let mut output = File::create_new(to)?;
+    let copied = ops
+        .copy_stream(&mut input, &mut output)
+        .and_then(|()| output.sync_all());
+    drop(output);
+    if copied.is_err()
+        && let Err(err) = std::fs::remove_file(to)
+    {
+        warn!("Could not remove incomplete {}: {err}", to.display());
     }
+    copied
+}
+
+/// Rename, or copy and delete across volumes. `from` survives any failure.
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let moved = std::fs::copy(from, to).and_then(|_| std::fs::remove_file(from));
+    if moved.is_err() && from.exists() {
+        let _ = std::fs::remove_file(to);
+    }
+    moved
 }
 
 /// Run `f` as a progress stage (start/finish reported even on error).
@@ -430,13 +409,6 @@ fn stage<T>(on_progress: &mut Option<ProgressFn>, name: &str, f: impl FnOnce() -
 // Flow
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct Cleanup {
-    temporary: Option<tempfile::TempPath>,
-    backup: Option<PathBuf>,
-    backup_directory: Option<PathBuf>,
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_copy_with(
     ops: &dyn SaveOps,
@@ -449,10 +421,8 @@ pub(crate) fn save_copy_with(
     mut on_progress: Option<ProgressFn>,
 ) -> ApplyResult {
     let started = Instant::now();
-    let mut cleanup = Cleanup::default();
     let output = std::path::absolute(destination).unwrap_or_else(|_| destination.to_path_buf());
-
-    let outcome = run_flow(
+    let mut result = run_flow(
         ops,
         writer,
         video,
@@ -461,32 +431,9 @@ pub(crate) fn save_copy_with(
         overwrite,
         position_ms,
         &mut on_progress,
-        &mut cleanup,
-    );
-
-    let mut result = match outcome {
-        Ok(result) => result,
-        Err(err) => {
-            let mut recovery = String::new();
-            if let Some(backup) = cleanup.backup.take() {
-                recovery = restore_backup(ops, &backup, &output).unwrap_or_default();
-            }
-            ApplyResult::failure(error_code(&err), format!("{err}{recovery}"))
-        }
-    };
+    )
+    .unwrap_or_else(|err| ApplyResult::failure(error_code(&err), err.to_string()));
     result.elapsed_ms = started.elapsed().as_millis() as u64;
-    if let Some(temporary) = cleanup.temporary.take() {
-        let shown = temporary.to_path_buf();
-        if let Err(err) = temporary.close()
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            warn!("Could not remove staged copy {}: {err}", shown.display());
-        }
-    }
-    if let Some(dir) = cleanup.backup_directory.take() {
-        // A retained backup must remain available for recovery.
-        let _ = std::fs::remove_dir(dir);
-    }
     result
 }
 
@@ -500,43 +447,29 @@ fn run_flow(
     overwrite: bool,
     position_ms: Option<u64>,
     on_progress: &mut Option<ProgressFn>,
-    cleanup: &mut Cleanup,
 ) -> Result<ApplyResult, SaveError> {
     let source = video.path.as_path();
     refuse_source_alias(source, output)?;
-    let (source_digest, reuse) = stage(on_progress, "Verifying source and destination", || {
-        let source_digest = ops.digest(source)?;
-        let reuse = output.exists() && !overwrite;
-        if reuse && !verified(ops, output, &source_digest) {
-            return Err(SaveError::Exists(format!(
-                "Destination already exists: {}",
-                output.display()
-            )));
-        }
-        Ok((source_digest, reuse))
-    })?;
+    if output.exists() && !overwrite {
+        return Err(SaveError::Exists(format!(
+            "Destination already exists: {}",
+            output.display()
+        )));
+    }
 
-    let stem = output
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let suffix = output
-        .extension()
-        .or_else(|| source.extension())
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    let temporary = tempfile::Builder::new()
-        .prefix(&format!(".{stem}.save-"))
-        .suffix(&suffix)
-        .rand_bytes(8)
-        .tempfile_in(parent_dir(output))?
-        .into_temp_path();
-    let temp_path = temporary.to_path_buf();
-    cleanup.temporary = Some(temporary);
-
+    // Removed with everything in it when dropped. The writer puts its own
+    // temporary files next to the video it edits, so also in here.
+    let staging = tempfile::Builder::new().prefix("framecover-").tempdir()?;
+    let mut staged_path = staging.path().join(output.file_name().unwrap_or_default());
+    if staged_path.extension().is_none()
+        && let Some(extension) = source.extension()
+    {
+        staged_path.set_extension(extension);
+    }
     stage(on_progress, "Copying source video", || {
-        ops.copy_file(source, &temp_path)?;
-        if ops.digest(&temp_path)? != source_digest {
+        let source_digest = digest(source)?;
+        ops.copy_file(source, &staged_path)?;
+        if digest(&staged_path)? != source_digest {
             return Err(SaveError::Io(io::Error::other(
                 "Source changed while copying; please try again.",
             )));
@@ -545,7 +478,7 @@ fn run_flow(
     })?;
 
     let staged = VideoFile {
-        path: temp_path.clone(),
+        path: staged_path,
         is_writable: true,
         ..video.clone()
     };
@@ -556,70 +489,11 @@ fn run_flow(
         on_progress.as_mut().map(|cb| &mut **cb as ProgressFn<'_>),
     );
     result.output_path = None;
-    if !result.success {
-        return Ok(result);
-    }
-
-    let output_digest = stage(on_progress, "Verifying saved copy", || {
-        let output_digest = ops.digest(&temp_path)?;
-        refuse_source_alias(source, output)?;
-        if reuse {
-            let changed = || {
-                SaveError::Exists(format!(
-                    "Copy receipt changed while saving: {}",
-                    output.display()
-                ))
-            };
-            let receipt = read_receipt(output).ok_or_else(changed)?;
-            if !equals_one(receipt.get("version"))
-                || str_field(&receipt, "source_sha256") != Some(source_digest.as_str())
-            {
-                return Err(changed());
-            }
-            let name = output
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let backup_directory = tempfile::Builder::new()
-                .prefix(&format!(".{name}.backup-"))
-                .rand_bytes(8)
-                .tempdir_in(parent_dir(output))?
-                .keep();
-            cleanup.backup_directory = Some(backup_directory.clone());
-            let captured = backup_directory.join(&name);
-            ops.replace(output, &captured)?;
-            cleanup.backup = Some(captured.clone());
-            refuse_source_alias(source, &captured)?;
-            let expected = str_field(&receipt, "output_sha256");
-            if !captured.is_file() || Some(ops.digest(&captured)?.as_str()) != expected {
-                return Err(SaveError::Exists(format!(
-                    "Destination changed while saving: {}",
-                    output.display()
-                )));
-            }
-        }
-        Ok(output_digest)
-    })?;
-
-    if overwrite {
-        ops.replace(&temp_path, output)?;
-    } else {
-        ops.publish_exclusive(&temp_path, output)?;
-    }
-    result.output_path = Some(output.to_path_buf());
-    if let Some(backup) = cleanup.backup.take()
-        && let Err(err) = std::fs::remove_file(&backup)
-    {
-        warn!(
-            "Could not remove verified backup {}: {err}",
-            backup.display()
-        );
-    }
-    if let Err(err) = ops.write_receipt(output, &source_digest, &output_digest) {
-        warn!(
-            "Could not save copy receipt for {}: {err}",
-            output.display()
-        );
+    if result.success {
+        stage(on_progress, "Saving the copy", || {
+            publish_from_temp_with(ops, source, &staged.path, output, overwrite)
+        })?;
+        result.output_path = Some(output.to_path_buf());
     }
     Ok(result)
 }

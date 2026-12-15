@@ -361,7 +361,7 @@ impl Dialog {
     /// Text of the copy-conflict dialog body.
     pub fn conflict_text(destination: &Path) -> String {
         format!(
-            "'{}' already exists and could not be verified as a saved copy of this video.\n\n\
+            "'{}' already exists.\n\n\
 Overwrite it or add another suffix to save a separate copy?",
             destination.display()
         )
