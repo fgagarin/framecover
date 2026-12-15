@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
 <!-- insertion marker -->
+## [v0.7.1](https://github.com/fgagarin/framecover/releases/tag/v0.7.1) - 2026-12-16
+
+<small>[Compare with v0.7.0](https://github.com/fgagarin/framecover/compare/v0.7.0...v0.7.1)</small>
+
+### Bug Fixes
+
+- keep temporary files and receipts out of the video's folder ([1069870](https://github.com/fgagarin/framecover/commit/10698703a2a773d6e5380cddeef91bc609ca8e89) by Fedor Gagarin). Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+### Continuous Integration
+
+- unpack the Windows CLI zip with the system tar ([85a17da](https://github.com/fgagarin/framecover/commit/85a17daeea46860ef4d977e8ab10f21d0d46c00f) by Fedor Gagarin). Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
 ## [v0.7.0](https://github.com/fgagarin/framecover/releases/tag/v0.7.0) - 2026-12-07
 
 <small>[Compare with v0.6.1](https://github.com/fgagarin/framecover/compare/v0.6.1...v0.7.0)</small>
